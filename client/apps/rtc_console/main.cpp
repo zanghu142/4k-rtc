@@ -1,0 +1,3712 @@
+#include "c_rtc.h"
+#include "rtc_console_options.h"
+#include "rtc_vehicle_protocol/vehicle_control_protocol.h"
+#include "rtc_vision/vision_detection_codec.h"
+#include "rtc_vision/yolo_control_protocol.h"
+#include "vehicle_control_sender.h"
+#include "vehicle_state_log_limiter.h"
+
+#include <imgui.h>
+#include <backends/imgui_impl_opengl3.h>
+#include <backends/imgui_impl_sdl3.h>
+
+#ifndef SDL_MAIN_HANDLED
+#define SDL_MAIN_HANDLED
+#endif
+#include <SDL3/SDL.h>
+#include <SDL3/SDL_opengl.h>
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <csignal>
+#include <cfloat>
+#include <cstdint>
+#include <cmath>
+#include <condition_variable>
+#include <cstdio>
+#include <cstring>
+#include <deque>
+#include <fstream>
+#include <iostream>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <sstream>
+#include <string>
+#include <thread>
+#include <vector>
+
+#if defined(_WIN32)
+#include <windows.h>
+#elif defined(__linux__)
+#include <alsa/asoundlib.h>
+#include <unistd.h>
+#else
+#include <unistd.h>
+#endif
+
+namespace {
+
+constexpr const char* kDataChannelLabel = "datachannel";
+constexpr const char* kExternalAudioSource = "external_audio";
+constexpr const char* kExternalVideoSource = "merged_image";
+constexpr int kAutoOpenRetryMs = 3000;
+constexpr int kNoRenderStatusIntervalMs = 5000;
+constexpr uint64_t kVehicleDriveIntervalMs = 20;
+constexpr uint64_t kYoloStatusRetryMs = 1000;
+constexpr float kVehicleThrottleStep = 0.05f;
+constexpr float kGamepadAxisDeadzone = 0.25f;
+constexpr float kGamepadTriggerThreshold = 0.45f;
+constexpr uint64_t kGamepadThrottleRepeatMs = 160;
+constexpr int kMainWindowWidth = 1060;
+constexpr int kMainWindowHeight = 910;
+constexpr float kPanelLeft = 16.0f;
+constexpr float kPanelTop = 16.0f;
+constexpr float kPanelGap = 10.0f;
+constexpr float kVideoCardPadding = 14.0f;
+constexpr float kVideoOverlayPadding = 8.0f;
+constexpr float kFullscreenOverlayPadding = 20.0f;
+
+volatile std::sig_atomic_t g_stop_requested = 0;
+
+void HandleStopSignal(int) {
+  g_stop_requested = 1;
+}
+
+struct NetStatsView {
+  bool input = false;
+  std::string source_id;
+  unsigned long bitrate_bps = 0;
+  unsigned int width = 0;
+  unsigned int height = 0;
+  unsigned int fps = 0;
+  unsigned int loss_rate = 0;
+  unsigned int delay_ms = 0;
+  unsigned int key_frame_count = 0;
+  unsigned int fir_count = 0;
+  unsigned int pli_count = 0;
+  unsigned int nack_count = 0;
+  std::string codec_name;
+};
+
+struct VideoFrameView {
+  std::string stream_key;
+  std::string source_id;
+  RtcSessionId remote_sessionid = 0;
+  RtcMediaSourceType source_type = RtcMediaSourceType::Rtc;
+  size_t width = 0;
+  size_t height = 0;
+  size_t dimension = 0;
+  uint64_t frame_seq = 0;
+  std::vector<unsigned char> buffer;
+};
+
+struct VideoTextureView {
+  GLuint texture = 0;
+  int width = 0;
+  int height = 0;
+  uint64_t uploaded_frame_seq = 0;
+  bool uploaded_with_lr_interleave = false;
+  bool uploaded_as_2d = false;
+  std::vector<unsigned char> remapped_buffer;
+};
+
+struct VisionDetectionOverlayView {
+  vts_rtc::vision::FrameDetections frame_detections;
+  std::chrono::steady_clock::time_point updated_at;
+};
+
+struct VisionOverlaySnapshot {
+  VisionDetectionOverlayView overlay;
+  std::map<uint32_t, std::string> class_labels_by_id;
+};
+
+struct EdgeFeedbackView {
+  uint64_t envelope_seq = 0;
+  vts_rtc::vehicle::VehicleState state;
+  std::chrono::steady_clock::time_point updated_at;
+};
+
+struct NormalizedRect {
+  float left = 0.0f;
+  float top = 0.0f;
+  float right = 0.0f;
+  float bottom = 0.0f;
+};
+
+std::string MakeVideoStreamKey(RtcSessionId remote_sessionid,
+                               const std::string& source_id) {
+  std::ostringstream key;
+  key << remote_sessionid << ":" << source_id;
+  return key.str();
+}
+
+size_t ScaleIndexNearest(size_t dst_index, size_t dst_count, size_t src_count) {
+  if (src_count <= 1 || dst_count <= 1) {
+    return 0;
+  }
+
+  const uint64_t numerator =
+      static_cast<uint64_t>(dst_index) * static_cast<uint64_t>(src_count - 1);
+  const uint64_t denominator = static_cast<uint64_t>(dst_count - 1);
+  return static_cast<size_t>((numerator + denominator / 2) / denominator);
+}
+
+bool RasterizeFrameToRenderedHorizontalInterleave(
+    const VideoFrameView& frame,
+    size_t output_width,
+    size_t output_height,
+    std::vector<unsigned char>* output) {
+  if (!output || output_width == 0 || output_height == 0 || frame.width < 2 ||
+      (frame.width % 2) != 0 || frame.height == 0 || frame.dimension == 0) {
+    return false;
+  }
+
+  const size_t frame_bytes = frame.width * frame.height * frame.dimension;
+  if (frame.buffer.size() < frame_bytes) {
+    return false;
+  }
+
+  const size_t half_width = frame.width / 2;
+  const size_t pixel_bytes = frame.dimension;
+  const size_t src_row_bytes = frame.width * pixel_bytes;
+  const size_t dst_row_bytes = output_width * pixel_bytes;
+  const size_t left_output_columns = (output_width + 1) / 2;
+  const size_t right_output_columns = output_width / 2;
+  output->resize(output_width * output_height * pixel_bytes);
+
+  for (size_t y = 0; y < output_height; ++y) {
+    const size_t src_y = ScaleIndexNearest(y, output_height, frame.height);
+    const unsigned char* src_row = frame.buffer.data() + src_y * src_row_bytes;
+    const unsigned char* left_row = src_row;
+    const unsigned char* right_row = src_row + half_width * pixel_bytes;
+    unsigned char* dst_row = output->data() + y * dst_row_bytes;
+
+    for (size_t x = 0; x < output_width; ++x) {
+      const bool use_left = (x % 2) == 0;
+      const size_t half_index = x / 2;
+      const size_t src_x = ScaleIndexNearest(
+          half_index, use_left ? left_output_columns : right_output_columns,
+          half_width);
+      const unsigned char* src_pixel =
+          (use_left ? left_row : right_row) + src_x * pixel_bytes;
+      std::memcpy(dst_row + x * pixel_bytes, src_pixel, pixel_bytes);
+    }
+  }
+
+  return true;
+}
+
+bool DuplicateLeftEyeAcrossFrame(const VideoFrameView& frame,
+                                 std::vector<unsigned char>* output) {
+  if (!output || frame.width < 2 || (frame.width % 2) != 0 ||
+      frame.height == 0 || frame.dimension == 0) {
+    return false;
+  }
+  const size_t frame_bytes = frame.width * frame.height * frame.dimension;
+  if (frame.buffer.size() < frame_bytes) {
+    return false;
+  }
+
+  const size_t half_row_bytes = frame.width * frame.dimension / 2;
+  const size_t row_bytes = half_row_bytes * 2;
+  output->resize(frame_bytes);
+  for (size_t y = 0; y < frame.height; ++y) {
+    const unsigned char* source = frame.buffer.data() + y * row_bytes;
+    unsigned char* destination = output->data() + y * row_bytes;
+    std::memcpy(destination, source, half_row_bytes);
+    std::memcpy(destination + half_row_bytes, source, half_row_bytes);
+  }
+  return true;
+}
+
+std::string JoinPath(const std::string& base, const std::string& leaf) {
+  if (base.empty()) {
+    return leaf;
+  }
+  if (base.back() == '/' || base.back() == '\\') {
+    return base + leaf;
+  }
+#if defined(_WIN32)
+  return base + "\\" + leaf;
+#else
+  return base + "/" + leaf;
+#endif
+}
+
+bool FileExists(const std::string& path) {
+  std::ifstream f(path, std::ios::binary);
+  return f.good();
+}
+
+std::string ExecutableDir() {
+#if defined(_WIN32)
+  char path[MAX_PATH] = {0};
+  const DWORD len = GetModuleFileNameA(nullptr, path, MAX_PATH);
+  if (len == 0 || len == MAX_PATH) {
+    return ".";
+  }
+  std::string s(path, len);
+  const size_t pos = s.find_last_of("\\/");
+  if (pos == std::string::npos) {
+    return ".";
+  }
+  return s.substr(0, pos);
+#else
+  char path[4096] = {0};
+  const ssize_t len = readlink("/proc/self/exe", path, sizeof(path) - 1);
+  if (len <= 0) {
+    return ".";
+  }
+  path[len] = '\0';
+  std::string s(path);
+  const size_t pos = s.find_last_of('/');
+  if (pos == std::string::npos) {
+    return ".";
+  }
+  return s.substr(0, pos);
+#endif
+}
+
+const char* ServerStateText(RtcServerConnectionState state) {
+  switch (state) {
+    case ServerConnecting:
+      return "Connecting";
+    case ServerConnected:
+      return "Connected";
+    case ServerLogined:
+      return "Logined";
+    case ServerDisconnected:
+      return "Disconnected";
+    case ServerReconnecting:
+      return "Reconnecting";
+    default:
+      return "Unknown";
+  }
+}
+
+const char* P2PStateText(RtcP2PState state) {
+  switch (state) {
+    case P2PNew:
+      return "New";
+    case P2PConnecting:
+      return "Connecting";
+    case P2PConnected:
+      return "Connected";
+    case P2PDisconnected:
+      return "Disconnected";
+    case P2PFailed:
+      return "Failed";
+    case P2PClosed:
+      return "Closed";
+    default:
+      return "Unknown";
+  }
+}
+
+const char* VehicleGearText(vts_rtc::vehicle::VehicleGear gear) {
+  switch (gear) {
+    case vts_rtc::vehicle::VehicleGear::Neutral:
+      return "Neutral";
+    case vts_rtc::vehicle::VehicleGear::Forward:
+      return "Forward";
+    case vts_rtc::vehicle::VehicleGear::Reverse:
+      return "Reverse";
+    default:
+      return "Unknown";
+  }
+}
+
+const char* DriveDirectionText(vts_rtc::vehicle::DriveDirection direction) {
+  switch (direction) {
+    case vts_rtc::vehicle::DriveDirection::Stop:
+      return "Stop";
+    case vts_rtc::vehicle::DriveDirection::Forward:
+      return "Forward";
+    case vts_rtc::vehicle::DriveDirection::Reverse:
+      return "Reverse";
+    default:
+      return "Unknown";
+  }
+}
+
+const char* SteeringDirectionText(
+    vts_rtc::vehicle::SteeringDirection direction) {
+  switch (direction) {
+    case vts_rtc::vehicle::SteeringDirection::Center:
+      return "Center";
+    case vts_rtc::vehicle::SteeringDirection::Left:
+      return "Left";
+    case vts_rtc::vehicle::SteeringDirection::Right:
+      return "Right";
+    default:
+      return "Unknown";
+  }
+}
+
+const char* DogActionText(vts_rtc::vehicle::DogActionType action) {
+  switch (action) {
+    case vts_rtc::vehicle::DogActionType::LateralLeft:
+      return "lateral_left";
+    case vts_rtc::vehicle::DogActionType::LateralRight:
+      return "lateral_right";
+    case vts_rtc::vehicle::DogActionType::LateralStop:
+      return "lateral_stop";
+    case vts_rtc::vehicle::DogActionType::Stand:
+      return "stand";
+    case vts_rtc::vehicle::DogActionType::LieDown:
+      return "lie_down";
+    case vts_rtc::vehicle::DogActionType::Unknown:
+    default:
+      return "Unknown";
+  }
+}
+
+const char* VehicleErrorCodeText(
+    vts_rtc::vehicle::VehicleErrorCode error_code) {
+  switch (error_code) {
+    case vts_rtc::vehicle::VehicleErrorCode::None:
+      return "none";
+    case vts_rtc::vehicle::VehicleErrorCode::InvalidArgument:
+      return "invalid_argument";
+    case vts_rtc::vehicle::VehicleErrorCode::InvalidState:
+      return "invalid_state";
+    case vts_rtc::vehicle::VehicleErrorCode::Internal:
+      return "internal";
+    default:
+      return "unknown";
+  }
+}
+
+uint64_t SteadyTimeMs() {
+  return static_cast<uint64_t>(
+      std::chrono::duration_cast<std::chrono::milliseconds>(
+          std::chrono::steady_clock::now().time_since_epoch())
+          .count());
+}
+
+class RtcAudioPlayer {
+ public:
+  RtcAudioPlayer() {
+    worker_ = std::thread([this]() { PlaybackLoop(); });
+  }
+
+  ~RtcAudioPlayer() {
+    stop_.store(true);
+    cv_.notify_all();
+    if (worker_.joinable()) {
+      worker_.join();
+    }
+    CloseDevice();
+  }
+
+  void PushFrame(size_t bits_per_sample,
+                 size_t sample_rate,
+                 size_t number_of_channels,
+                 const void* audio_data,
+                 size_t sz_audio_data) {
+    if (!audio_data || sz_audio_data == 0 || bits_per_sample == 0 ||
+        number_of_channels == 0 || sample_rate == 0) {
+      return;
+    }
+
+    AudioPacket packet;
+    packet.bits_per_sample = bits_per_sample;
+    packet.sample_rate = sample_rate;
+    packet.number_of_channels = number_of_channels;
+    const char* begin = static_cast<const char*>(audio_data);
+    packet.data.assign(begin, begin + sz_audio_data);
+
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      if (queue_.size() >= kMaxQueuedPackets) {
+        queue_.pop_front();
+      }
+      queue_.push_back(std::move(packet));
+    }
+    cv_.notify_one();
+  }
+
+  void Clear() {
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      queue_.clear();
+    }
+#if defined(__linux__)
+    if (pcm_device_) {
+      snd_pcm_drop(pcm_device_);
+      snd_pcm_prepare(pcm_device_);
+    }
+#endif
+  }
+
+ private:
+  struct AudioPacket {
+    size_t bits_per_sample = 0;
+    size_t sample_rate = 0;
+    size_t number_of_channels = 0;
+    std::vector<char> data;
+  };
+
+  void PlaybackLoop() {
+    while (!stop_.load()) {
+      AudioPacket packet;
+      {
+        std::unique_lock<std::mutex> lock(mutex_);
+        cv_.wait(lock,
+                 [this]() { return stop_.load() || !queue_.empty(); });
+        if (stop_.load()) {
+          break;
+        }
+        packet = std::move(queue_.front());
+        queue_.pop_front();
+      }
+      PlayPacket(packet);
+    }
+  }
+
+  void PlayPacket(const AudioPacket& packet) {
+    if (packet.data.empty()) {
+      return;
+    }
+
+#if defined(__linux__)
+    if (!EnsureDevice(packet.bits_per_sample, packet.sample_rate,
+                      packet.number_of_channels)) {
+      return;
+    }
+
+    const size_t bytes_per_sample = packet.bits_per_sample / 8;
+    const size_t bytes_per_frame = bytes_per_sample * packet.number_of_channels;
+    if (bytes_per_frame == 0) {
+      return;
+    }
+
+    const snd_pcm_uframes_t total_frames =
+        static_cast<snd_pcm_uframes_t>(packet.data.size() / bytes_per_frame);
+    snd_pcm_uframes_t sent_frames = 0;
+    const char* data_ptr = packet.data.data();
+
+    while (!stop_.load() && sent_frames < total_frames) {
+      const snd_pcm_sframes_t written = snd_pcm_writei(
+          pcm_device_, data_ptr + sent_frames * bytes_per_frame,
+          total_frames - sent_frames);
+      if (written > 0) {
+        sent_frames += static_cast<snd_pcm_uframes_t>(written);
+        continue;
+      }
+      if (written == -EAGAIN) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        continue;
+      }
+
+      const int recovered =
+          snd_pcm_recover(pcm_device_, static_cast<int>(written), 1);
+      if (recovered < 0) {
+        snd_pcm_prepare(pcm_device_);
+        break;
+      }
+    }
+#else
+    (void)packet;
+#endif
+  }
+
+#if defined(__linux__)
+  snd_pcm_format_t BitsToFormat(size_t bits_per_sample) {
+    switch (bits_per_sample) {
+      case 8:
+        return SND_PCM_FORMAT_S8;
+      case 16:
+        return SND_PCM_FORMAT_S16_LE;
+      case 24:
+        return SND_PCM_FORMAT_S24_LE;
+      case 32:
+        return SND_PCM_FORMAT_S32_LE;
+      default:
+        return SND_PCM_FORMAT_UNKNOWN;
+    }
+  }
+
+  bool EnsureDevice(size_t bits_per_sample,
+                    size_t sample_rate,
+                    size_t number_of_channels) {
+    if (pcm_device_ && bits_per_sample == configured_bits_per_sample_ &&
+        sample_rate == configured_sample_rate_ &&
+        number_of_channels == configured_channels_) {
+      return true;
+    }
+
+    CloseDevice();
+
+    const snd_pcm_format_t format = BitsToFormat(bits_per_sample);
+    if (format == SND_PCM_FORMAT_UNKNOWN) {
+      return false;
+    }
+
+    if (snd_pcm_open(&pcm_device_, "default", SND_PCM_STREAM_PLAYBACK, 0) < 0) {
+      pcm_device_ = nullptr;
+      return false;
+    }
+
+    snd_pcm_hw_params_t* hw_params = nullptr;
+    snd_pcm_hw_params_alloca(&hw_params);
+    if (snd_pcm_hw_params_any(pcm_device_, hw_params) < 0) {
+      CloseDevice();
+      return false;
+    }
+    if (snd_pcm_hw_params_set_access(pcm_device_, hw_params,
+                                     SND_PCM_ACCESS_RW_INTERLEAVED) < 0) {
+      CloseDevice();
+      return false;
+    }
+    if (snd_pcm_hw_params_set_format(pcm_device_, hw_params, format) < 0) {
+      CloseDevice();
+      return false;
+    }
+    if (snd_pcm_hw_params_set_channels(
+            pcm_device_, hw_params,
+            static_cast<unsigned int>(number_of_channels)) < 0) {
+      CloseDevice();
+      return false;
+    }
+
+    unsigned int rate = static_cast<unsigned int>(sample_rate);
+    if (snd_pcm_hw_params_set_rate_near(pcm_device_, hw_params, &rate, nullptr) <
+        0) {
+      CloseDevice();
+      return false;
+    }
+
+    snd_pcm_uframes_t period_size = rate / 100;
+    if (period_size < 80) {
+      period_size = 80;
+    }
+    snd_pcm_hw_params_set_period_size_near(pcm_device_, hw_params, &period_size,
+                                           nullptr);
+    snd_pcm_uframes_t buffer_size = period_size * 4;
+    snd_pcm_hw_params_set_buffer_size_near(pcm_device_, hw_params, &buffer_size);
+
+    if (snd_pcm_hw_params(pcm_device_, hw_params) < 0) {
+      CloseDevice();
+      return false;
+    }
+    if (snd_pcm_prepare(pcm_device_) < 0) {
+      CloseDevice();
+      return false;
+    }
+
+    configured_bits_per_sample_ = bits_per_sample;
+    configured_sample_rate_ = sample_rate;
+    configured_channels_ = number_of_channels;
+    return true;
+  }
+#endif
+
+  void CloseDevice() {
+#if defined(__linux__)
+    if (pcm_device_) {
+      snd_pcm_drop(pcm_device_);
+      snd_pcm_close(pcm_device_);
+      pcm_device_ = nullptr;
+    }
+    configured_bits_per_sample_ = 0;
+    configured_sample_rate_ = 0;
+    configured_channels_ = 0;
+#endif
+  }
+
+  static constexpr size_t kMaxQueuedPackets = 200;
+
+  std::mutex mutex_;
+  std::condition_variable cv_;
+  std::deque<AudioPacket> queue_;
+  std::thread worker_;
+  std::atomic<bool> stop_{false};
+
+#if defined(__linux__)
+  snd_pcm_t* pcm_device_ = nullptr;
+  size_t configured_bits_per_sample_ = 0;
+  size_t configured_sample_rate_ = 0;
+  size_t configured_channels_ = 0;
+#endif
+};
+
+class SDLOpenGLWindow {
+ public:
+  bool Init(const char* title, int width, int height) {
+    if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD)) {
+      return false;
+    }
+    initialized_ = true;
+
+    SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_CORE);
+    SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3);
+    SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 0);
+    SDL_GL_SetAttribute(SDL_GL_DOUBLEBUFFER, 1);
+    SDL_GL_SetAttribute(SDL_GL_DEPTH_SIZE, 24);
+    SDL_GL_SetAttribute(SDL_GL_STENCIL_SIZE, 8);
+
+    window_ = SDL_CreateWindow(title, width, height,
+                               SDL_WINDOW_OPENGL | SDL_WINDOW_RESIZABLE);
+    if (!window_) {
+      SDL_Quit();
+      initialized_ = false;
+      return false;
+    }
+    SDL_SetWindowMinimumSize(window_, 800, 600);
+    gl_context_ = SDL_GL_CreateContext(window_);
+    if (!gl_context_) {
+      SDL_DestroyWindow(window_);
+      window_ = nullptr;
+      SDL_Quit();
+      initialized_ = false;
+      return false;
+    }
+
+    if (!SDL_GL_MakeCurrent(window_, gl_context_)) {
+      SDL_GL_DestroyContext(gl_context_);
+      gl_context_ = nullptr;
+      SDL_DestroyWindow(window_);
+      window_ = nullptr;
+      SDL_Quit();
+      initialized_ = false;
+      return false;
+    }
+    SDL_GL_SetSwapInterval(1);
+
+    width_ = width;
+    height_ = height;
+    return true;
+  }
+
+  void Shutdown() {
+    if (gl_context_) {
+      SDL_GL_DestroyContext(gl_context_);
+      gl_context_ = nullptr;
+    }
+    if (window_) {
+      SDL_DestroyWindow(window_);
+      window_ = nullptr;
+    }
+    if (initialized_) {
+      SDL_Quit();
+      initialized_ = false;
+    }
+  }
+
+  void PumpEvents(ImGuiIO& /*io*/, bool* should_close) {
+    SDL_Event event;
+    while (SDL_PollEvent(&event)) {
+      ImGui_ImplSDL3_ProcessEvent(&event);
+      if (event.type == SDL_EVENT_QUIT) {
+        *should_close = true;
+      } else if (event.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED &&
+                 event.window.windowID == SDL_GetWindowID(window_)) {
+        *should_close = true;
+      }
+    }
+    SDL_GetWindowSize(window_, &width_, &height_);
+  }
+
+  void SwapBuffers() { SDL_GL_SwapWindow(window_); }
+
+  bool SetFullscreen(bool fullscreen) {
+    if (!window_) {
+      return false;
+    }
+    if (!SDL_SetWindowFullscreen(window_, fullscreen)) {
+      return false;
+    }
+    return SDL_SyncWindow(window_);
+  }
+
+  bool IsFullscreen() const {
+    if (!window_) {
+      return false;
+    }
+    return (SDL_GetWindowFlags(window_) & SDL_WINDOW_FULLSCREEN) != 0;
+  }
+
+  int width() const { return width_; }
+  int height() const { return height_; }
+  SDL_Window* window() const { return window_; }
+  SDL_GLContext gl_context() const { return gl_context_; }
+
+ private:
+  SDL_Window* window_ = nullptr;
+  SDL_GLContext gl_context_ = nullptr;
+  bool initialized_ = false;
+  int width_ = 0;
+  int height_ = 0;
+};
+
+class RtcConsoleApp {
+ public:
+  explicit RtcConsoleApp(const rtc_console::AppOptions& options)
+      : options_(options) {
+    instance_ = this;
+    std::memset(open_room_id_, 0, sizeof(open_room_id_));
+
+    std::snprintf(open_room_id_, sizeof(open_room_id_), "%s",
+                  options_.room_id.c_str());
+  }
+
+  ~RtcConsoleApp() {
+    StopMediaFeed();
+    DestroyRtc();
+    FreeMediaBuffers();
+    instance_ = nullptr;
+  }
+
+  bool Init() {
+    ResolveAssetPaths();
+    const rtc_console::AppConfig config =
+        rtc_console::LoadConfig(rtc_cfg_path_);
+    if (!options_.room_id_from_command_line) {
+      options_.room_id = config.room_id;
+      std::snprintf(open_room_id_, sizeof(open_room_id_), "%s",
+                    options_.room_id.c_str());
+    }
+    auto_open_room_ = config.auto_open_room;
+    AppendLog(std::string("Target room: ") + options_.room_id);
+    AppendLog(std::string("Room auto-open: ") +
+              (auto_open_room_ ? "enabled" : "disabled"));
+    if (!InitRtc()) {
+      return false;
+    }
+    return true;
+  }
+
+  void Run() {
+    if (options_.no_render) {
+      RunWithoutRenderer();
+      return;
+    }
+
+    SDLOpenGLWindow window;
+    if (!window.Init("rtc-framework | rtc_console", kMainWindowWidth,
+                     kMainWindowHeight)) {
+      AppendLog("SDLOpenGLWindow init failed");
+      return;
+    }
+
+    IMGUI_CHECKVERSION();
+    ImGui::CreateContext();
+    ImGuiIO& io = ImGui::GetIO();
+    io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
+    ImGui::StyleColorsDark();
+
+    if (!ImGui_ImplSDL3_InitForOpenGL(window.window(), window.gl_context())) {
+      AppendLog("ImGui_ImplSDL3_InitForOpenGL failed");
+      ImGui::DestroyContext();
+      window.Shutdown();
+      return;
+    }
+    if (!ImGui_ImplOpenGL3_Init("#version 130")) {
+      AppendLog("ImGui_ImplOpenGL3_Init failed");
+      ImGui_ImplSDL3_Shutdown();
+      ImGui::DestroyContext();
+      window.Shutdown();
+      return;
+    }
+
+    bool should_close = false;
+    auto last_tick = std::chrono::steady_clock::now();
+    ui_window_ = &window;
+
+    while (!should_close) {
+      const auto now = std::chrono::steady_clock::now();
+      MaybeOpenConfiguredRoom(now);
+      float delta = std::chrono::duration<float>(now - last_tick).count();
+      last_tick = now;
+      if (delta <= 0.0f) {
+        delta = 1.0f / 60.0f;
+      }
+
+      io.DisplaySize = ImVec2(static_cast<float>(window.width()),
+                              static_cast<float>(window.height()));
+      io.DeltaTime = delta;
+
+      window.PumpEvents(io, &should_close);
+
+      ImGui_ImplSDL3_NewFrame();
+      ImGui_ImplOpenGL3_NewFrame();
+      ImGui::NewFrame();
+
+      DrawUi();
+      TickVehicleControl(SteadyTimeMs());
+
+      ImGui::Render();
+      glViewport(0, 0, window.width(), window.height());
+      glClearColor(0.10f, 0.11f, 0.14f, 1.0f);
+      glClear(GL_COLOR_BUFFER_BIT);
+      ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
+      window.SwapBuffers();
+
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+
+    ReleaseVideoTextures();
+    ui_window_ = nullptr;
+    CloseGamepad();
+    ImGui_ImplSDL3_Shutdown();
+    ImGui_ImplOpenGL3_Shutdown();
+    ImGui::DestroyContext();
+    window.Shutdown();
+  }
+
+ private:
+  void RunWithoutRenderer() {
+    g_stop_requested = 0;
+    std::signal(SIGINT, HandleStopSignal);
+    std::signal(SIGTERM, HandleStopSignal);
+    AppendLog(std::string("No-render mode started; room=") + options_.room_id);
+    auto next_status_at = std::chrono::steady_clock::now() +
+                          std::chrono::milliseconds(
+                              kNoRenderStatusIntervalMs);
+
+    while (!g_stop_requested) {
+      const auto now = std::chrono::steady_clock::now();
+      MaybeOpenConfiguredRoom(now);
+      if (now >= next_status_at) {
+        AppendNoRenderStatus();
+        next_status_at = now +
+                         std::chrono::milliseconds(
+                             kNoRenderStatusIntervalMs);
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+
+    AppendLog("No-render mode stopped");
+  }
+
+  void AppendNoRenderStatus() {
+    std::ostringstream oss;
+    oss << "No-render status: server=" << ServerStateText(server_state_.load())
+        << " room_opened=" << (auto_room_opened_.load() ? "yes" : "no")
+        << " recv_video=" << remote_video_frames_.load()
+        << " recv_audio=" << remote_audio_frames_.load();
+    AppendLog(oss.str());
+  }
+
+  void MaybeOpenConfiguredRoom(std::chrono::steady_clock::time_point now) {
+    if (!auto_open_room_ || server_state_.load() != ServerLogined ||
+        auto_room_opened_.load()) {
+      return;
+    }
+    if (last_auto_open_attempt_.time_since_epoch().count() != 0 &&
+        now - last_auto_open_attempt_ <
+            std::chrono::milliseconds(kAutoOpenRetryMs)) {
+      return;
+    }
+
+    last_auto_open_attempt_ = now;
+    const RtcErrorCode code =
+        RtcOpenRoom(const_cast<char*>(options_.room_id.c_str()),
+                    RtcRoomType::VideoBroadcasting, false);
+    AppendLogWithCode("RtcOpenRoom(auto)", code);
+    if (code == RtcErrorCode::OK ||
+        code == RtcErrorCode::AgentAlreadyInRoom) {
+      auto_room_opened_.store(true);
+    }
+  }
+
+  bool InitRtc() {
+    RtcInitParams params;
+    std::memset(&params, 0, sizeof(params));
+    params.config_filepath = rtc_cfg_path_.c_str();
+    params.room_handler = &RtcConsoleApp::OnRoom;
+    params.P2P_state_handler = &RtcConsoleApp::OnP2PState;
+    params.datachannel_state_handler = &RtcConsoleApp::OnDataChannelState;
+    params.serverconnection_state_handler = &RtcConsoleApp::OnServerConnectionState;
+    params.recv_msg_handler = &RtcConsoleApp::OnRecvMessage;
+    params.recv_audioframe_handler = &RtcConsoleApp::OnRecvAudioFrame;
+    params.recv_frame_handler = &RtcConsoleApp::OnRecvFrame;
+    params.channel_network_stats_handler = &RtcConsoleApp::OnChannelNetworkStats;
+
+    const RtcErrorCode init_code = RtcInitAgentV2(params);
+    if (init_code != RtcErrorCode::OK) {
+      AppendLogWithCode("RtcInitAgentV2", init_code);
+      return false;
+    }
+    AppendLog("RtcInitAgentV2 success");
+
+    const RtcErrorCode dc_code =
+        RtcAddDataChannel(kDataChannelLabel, RtcPriorityType::High, true, -1);
+    if (dc_code != RtcErrorCode::OK) {
+      AppendLogWithCode("RtcAddDataChannel(datachannel)", dc_code);
+      return false;
+    }
+    AppendLog("RtcAddDataChannel(datachannel) success");
+
+    const RtcErrorCode vision_dc_code = RtcAddDataChannel(
+        vts_rtc::vision::kVisionDetectionChannelLabel, RtcPriorityType::Medium,
+        false, 0);
+    if (vision_dc_code != RtcErrorCode::OK) {
+      AppendLogWithCode("RtcAddDataChannel(vision.detect.v1)", vision_dc_code);
+      return false;
+    }
+    AppendLog("RtcAddDataChannel(vision.detect.v1) success");
+
+    const RtcErrorCode yolo_dc_code = RtcAddDataChannel(
+        vts_rtc::vision::kYoloControlChannelLabel, RtcPriorityType::High,
+        true, -1);
+    if (yolo_dc_code != RtcErrorCode::OK) {
+      AppendLogWithCode("RtcAddDataChannel(vision.yolo_control.v1)",
+                        yolo_dc_code);
+      return false;
+    }
+    AppendLog("RtcAddDataChannel(vision.yolo_control.v1) success");
+
+    const RtcErrorCode vehicle_control_dc_code = RtcAddDataChannel(
+        vts_rtc::vehicle::kVehicleControlChannelLabel, RtcPriorityType::High,
+        false, 0);
+    if (vehicle_control_dc_code != RtcErrorCode::OK) {
+      AppendLogWithCode("RtcAddDataChannel(vehicle.control.v1)",
+                        vehicle_control_dc_code);
+      return false;
+    }
+    AppendLog("RtcAddDataChannel(vehicle.control.v1) success");
+
+    const RtcErrorCode vehicle_event_dc_code = RtcAddDataChannel(
+        vts_rtc::vehicle::kVehicleEventChannelLabel, RtcPriorityType::High,
+        true, -1);
+    if (vehicle_event_dc_code != RtcErrorCode::OK) {
+      AppendLogWithCode("RtcAddDataChannel(vehicle.event.v1)",
+                        vehicle_event_dc_code);
+      return false;
+    }
+    AppendLog("RtcAddDataChannel(vehicle.event.v1) success");
+
+    const RtcErrorCode vehicle_state_dc_code = RtcAddDataChannel(
+        vts_rtc::vehicle::kVehicleStateChannelLabel, RtcPriorityType::Medium,
+        false, 0);
+    if (vehicle_state_dc_code != RtcErrorCode::OK) {
+      AppendLogWithCode("RtcAddDataChannel(vehicle.state.v1)",
+                        vehicle_state_dc_code);
+      return false;
+    }
+    AppendLog("RtcAddDataChannel(vehicle.state.v1) success");
+
+    rtc_inited_ = true;
+    if (!options_.no_render) {
+      LoadVideoSourceList();
+    }
+    return true;
+  }
+
+  void DestroyRtc() {
+    if (rtc_inited_) {
+      RtcDestoryAgent();
+      rtc_inited_ = false;
+    }
+  }
+
+  void ResolveAssetPaths() {
+    const std::string exe_dir = ExecutableDir();
+    std::vector<std::string> base_candidates;
+    base_candidates.push_back(".");
+
+    std::string current = exe_dir;
+    for (int i = 0; i < 5; ++i) {
+      base_candidates.push_back(current);
+      current = JoinPath(current, "..");
+    }
+
+    rtc_cfg_path_ = FindAsset("rtc.cfg", "config", base_candidates);
+    pcm_path_ = FindAsset("8k16bit.pcm", "test_data", base_candidates);
+    yuv_path_ = FindAsset("zjlabs.yuv", "test_data", base_candidates);
+
+    AppendLog(std::string("rtc.cfg: ") + rtc_cfg_path_);
+    AppendLog(std::string("8k16bit.pcm: ") + pcm_path_);
+    AppendLog(std::string("zjlabs.yuv: ") + yuv_path_);
+  }
+
+  std::string FindAsset(const std::string& name,
+                        const std::string& directory,
+                        const std::vector<std::string>& base_candidates) {
+    for (const std::string& base : base_candidates) {
+      if (base.empty()) {
+        continue;
+      }
+
+      const std::string candidate_direct = JoinPath(base, name);
+      if (FileExists(candidate_direct)) {
+        return candidate_direct;
+      }
+
+      const std::string candidate_in_directory =
+          JoinPath(JoinPath(base, directory), name);
+      if (FileExists(candidate_in_directory)) {
+        return candidate_in_directory;
+      }
+    }
+    return name;
+  }
+
+  void LoadVideoSourceList() {
+    video_sources_.clear();
+    video_sources_.push_back("Local YUV420p");
+
+    RtcVideoDevices devices = nullptr;
+    size_t count = 0;
+    const RtcErrorCode code = RtcGetVideoDevices(&devices, &count);
+    if (code != RtcErrorCode::OK) {
+      AppendLogWithCode("RtcGetVideoDevices", code);
+      return;
+    }
+
+    for (size_t i = 0; i < count; ++i) {
+      const char* name = devices[i].device_name ? devices[i].device_name : "(unknown)";
+      video_sources_.push_back(name);
+    }
+    RtcDestoryVideoDevices(devices, count);
+
+    if (selected_video_source_ >= static_cast<int>(video_sources_.size())) {
+      selected_video_source_ = 0;
+    }
+  }
+
+  void DrawUi() {
+    ApplyPendingUiActions();
+    UpdatePanelLayout();
+    if (ui_window_ && fullscreen_video_stream_key_.empty() &&
+        ImGui::IsKeyPressed(ImGuiKey_F11)) {
+      ToggleWindowFullscreen();
+    }
+    UpdateVehicleInputFromKeyboard();
+    UpdateVehicleInputFromGamepad();
+    MaybeQueryYoloStatus(SteadyTimeMs());
+    MergeVehicleInputs();
+    DrawControlPanel();
+    DrawVideoPanel();
+    if (show_netstats_) {
+      DrawNetStatsHint();
+    }
+    if (show_eventlog_) {
+      DrawEventLogHint();
+    }
+    DrawFullscreenVideoOverlay();
+  }
+
+  void UpdatePanelLayout() {
+    ImGuiViewport* viewport = ImGui::GetMainViewport();
+    if (!viewport) {
+      return;
+    }
+    panel_left_ = kPanelLeft;
+    panel_width_ = std::max(320.0f, viewport->Size.x - kPanelLeft * 2.0f);
+    control_panel_top_ = kPanelTop;
+    control_panel_height_ = std::max(240.0f, viewport->Size.y * 0.30f);
+    video_panel_top_ = control_panel_top_ + control_panel_height_ + kPanelGap;
+    video_panel_height_ = std::max(
+        180.0f, viewport->Size.y - video_panel_top_ - kPanelLeft);
+  }
+
+  void DrawControlPanel() {
+    const ImGuiWindowFlags window_flags =
+        ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoCollapse |
+        ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoBringToFrontOnFocus;
+    ImGui::SetNextWindowPos(ImVec2(panel_left_, control_panel_top_), ImGuiCond_Always);
+    ImGui::SetNextWindowSize(ImVec2(panel_width_, control_panel_height_),
+                             ImGuiCond_Always);
+
+    ImGui::Begin("RTC Controls", nullptr, window_flags);
+
+    if (ImGui::BeginTable("ControlHeader", 2,
+                          ImGuiTableFlags_SizingStretchProp |
+                              ImGuiTableFlags_NoSavedSettings,
+                          ImVec2(-FLT_MIN, 0.0f))) {
+      ImGui::TableSetupColumn("Status", ImGuiTableColumnFlags_WidthStretch, 1.0f);
+      ImGui::TableSetupColumn("Tools", ImGuiTableColumnFlags_WidthFixed, 380.0f);
+      ImGui::TableNextRow();
+
+      ImGui::TableSetColumnIndex(0);
+      ImGui::Text("Server: %s", ServerStateText(server_state_.load()));
+      ImGui::SameLine();
+      ImGui::Text("YOLO: %s", yolo_status_known_
+                                  ? (yolo_enabled_ ? "On" : "Off")
+                                  : "Unknown");
+      ImGui::Text("Remote Frames   video=%llu   audio=%llu",
+                  static_cast<unsigned long long>(remote_video_frames_.load()),
+                  static_cast<unsigned long long>(remote_audio_frames_.load()));
+      ImGui::SameLine();
+      DrawVehicleControlTargetSelector();
+
+      ImGui::TableSetColumnIndex(1);
+      const float toggle_w = 116.0f;
+      if (ImGui::Button(show_netstats_ ? "Hide NetStats" : "Show NetStats",
+                        ImVec2(toggle_w, 0))) {
+        show_netstats_ = !show_netstats_;
+        if (show_netstats_) {
+          focus_netstats_hint_ = true;
+        }
+      }
+      ImGui::SameLine();
+      if (ImGui::Button(show_eventlog_ ? "Hide EventLog" : "Show EventLog",
+                        ImVec2(toggle_w, 0))) {
+        show_eventlog_ = !show_eventlog_;
+        if (show_eventlog_) {
+          focus_eventlog_hint_ = true;
+        }
+      }
+      ImGui::SameLine();
+      if (ImGui::Button(ui_window_ && ui_window_->IsFullscreen()
+                            ? "Windowed"
+                            : "Full Screen",
+                        ImVec2(toggle_w, 0))) {
+        ToggleWindowFullscreen();
+      }
+      ImGui::EndTable();
+    }
+
+    ImGui::Separator();
+    const float body_height = ImGui::GetContentRegionAvail().y;
+    if (ImGui::BeginTable("ControlBody", 2,
+                          ImGuiTableFlags_SizingStretchSame |
+                              ImGuiTableFlags_NoSavedSettings,
+                          ImVec2(-FLT_MIN, body_height))) {
+      ImGui::TableSetupColumn("Controls", ImGuiTableColumnFlags_WidthStretch,
+                              1.0f);
+      ImGui::TableSetupColumn("Feedback", ImGuiTableColumnFlags_WidthStretch,
+                              1.0f);
+      ImGui::TableNextRow();
+
+      ImGui::TableSetColumnIndex(0);
+      ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(10, 8));
+      ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(6, 6));
+      if (ImGui::BeginChild("ControlLeftCard", ImVec2(0, 0), true,
+                            ImGuiWindowFlags_NoScrollbar |
+                                ImGuiWindowFlags_NoScrollWithMouse)) {
+        const float side_btn_w = 96.0f;
+        const float action_btn_w = 108.0f;
+
+        ImGui::TextDisabled("SOURCE");
+        const float source_combo_w =
+            std::max(120.0f, ImGui::GetContentRegionAvail().x - side_btn_w - 6.0f);
+        ImGui::SetNextItemWidth(source_combo_w);
+        if (ImGui::BeginCombo(
+                "##video_source_combo",
+                video_sources_.empty() ? "(none)"
+                                       : video_sources_[selected_video_source_].c_str())) {
+          for (int i = 0; i < static_cast<int>(video_sources_.size()); ++i) {
+            const bool selected = (i == selected_video_source_);
+            if (ImGui::Selectable(video_sources_[i].c_str(), selected)) {
+              selected_video_source_ = i;
+            }
+            if (selected) {
+              ImGui::SetItemDefaultFocus();
+            }
+          }
+          ImGui::EndCombo();
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Refresh", ImVec2(side_btn_w, 0))) {
+          LoadVideoSourceList();
+        }
+
+        ImGui::Spacing();
+        ImGui::TextDisabled("ROOM");
+        ImGui::SetNextItemWidth(-1.0f);
+        ImGui::InputText("##open_room_input", open_room_id_, sizeof(open_room_id_));
+        if (ImGui::Button("Open Room", ImVec2(action_btn_w, 0))) {
+          const RtcErrorCode code =
+              RtcOpenRoom(open_room_id_, RtcRoomType::VideoBroadcasting, false);
+          AppendLogWithCode("RtcOpenRoom", code);
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Close Room", ImVec2(action_btn_w, 0))) {
+          const RtcErrorCode code = RtcCloseRoom(open_room_id_);
+          AppendLogWithCode("RtcCloseRoom", code);
+        }
+
+        const float room_combo_w =
+            std::max(120.0f, ImGui::GetContentRegionAvail().x - 86.0f - 6.0f);
+        ImGui::SetNextItemWidth(room_combo_w);
+        if (ImGui::BeginCombo(
+                "##rooms_combo",
+                rooms_.empty() || selected_room_ < 0 ||
+                        selected_room_ >= static_cast<int>(rooms_.size())
+                    ? "(none)"
+                    : rooms_[selected_room_].c_str())) {
+          for (int i = 0; i < static_cast<int>(rooms_.size()); ++i) {
+            const bool selected = (i == selected_room_);
+            if (ImGui::Selectable(rooms_[i].c_str(), selected)) {
+              selected_room_ = i;
+            }
+            if (selected) {
+              ImGui::SetItemDefaultFocus();
+            }
+          }
+          ImGui::EndCombo();
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Query", ImVec2(80.0f, 0))) {
+          QueryRooms();
+        }
+        if (ImGui::Button("Join Room", ImVec2(action_btn_w, 0))) {
+          JoinSelectedRoom();
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Leave Room", ImVec2(action_btn_w, 0))) {
+          const RtcErrorCode code = RtcLeaveRoom();
+          AppendLogWithCode("RtcLeaveRoom", code);
+          if (code == RtcErrorCode::OK) {
+            ResetSessionStateOnUi();
+            ResetVehicleControlOnUi(true);
+          }
+        }
+      }
+      ImGui::EndChild();
+      ImGui::PopStyleVar(2);
+
+      ImGui::TableSetColumnIndex(1);
+      ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(10, 8));
+      ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(6, 6));
+      if (ImGui::BeginChild("EdgeFeedbackCard", ImVec2(0, 0), true,
+                            ImGuiWindowFlags_NoScrollbar |
+                                ImGuiWindowFlags_NoScrollWithMouse)) {
+        DrawEdgeFeedbackPanel();
+      }
+      ImGui::EndChild();
+      ImGui::PopStyleVar(2);
+
+      ImGui::EndTable();
+    }
+
+    ImGui::End();
+  }
+
+  void DrawVehicleControlTargetSelector() {
+    const std::vector<uint32_t> targets =
+        vehicle_control_targets_.AvailableTargets();
+    const uint32_t selected =
+        vehicle_control_targets_.selected_target();
+    const std::string preview =
+        selected == 0 ? "Select vehicle target"
+                      : std::string("session ") + std::to_string(selected);
+
+    ImGui::TextDisabled("Vehicle target");
+    ImGui::SameLine();
+    ImGui::SetNextItemWidth(220.0f);
+    const bool control_input_active =
+        vehicle_control_enabled_ || gamepad_dog_actions_.lateral_active();
+    if (control_input_active) {
+      ImGui::BeginDisabled();
+    }
+    if (ImGui::BeginCombo("##vehicle_target_combo", preview.c_str())) {
+      const bool none_selected = selected == 0;
+      if (ImGui::Selectable("(none)", none_selected)) {
+        vehicle_control_targets_.SelectTarget(0);
+        AppendLog("Vehicle control target cleared");
+      }
+      if (none_selected) {
+        ImGui::SetItemDefaultFocus();
+      }
+
+      for (uint32_t target : targets) {
+        const std::string label =
+            std::string("session ") + std::to_string(target);
+        const bool target_selected = selected == target;
+        if (ImGui::Selectable(label.c_str(), target_selected) &&
+            vehicle_control_targets_.SelectTarget(target)) {
+          AppendLog(std::string("Vehicle control target selected: ") +
+                    std::to_string(target));
+        }
+        if (target_selected) {
+          ImGui::SetItemDefaultFocus();
+        }
+      }
+      ImGui::EndCombo();
+    }
+    if (control_input_active) {
+      ImGui::EndDisabled();
+    }
+  }
+
+  void DrawEdgeFeedbackPanel() {
+    ImGui::TextDisabled("EDGE FEEDBACK");
+
+    const uint32_t selected_target =
+        vehicle_control_targets_.selected_target();
+    const bool target_ready =
+        vehicle_control_targets_.selected_target_ready();
+    EdgeFeedbackView feedback;
+    bool has_feedback = false;
+    if (selected_target != 0) {
+      std::lock_guard<std::mutex> lock(edge_feedback_mutex_);
+      const auto it = edge_feedback_by_session_.find(selected_target);
+      if (it != edge_feedback_by_session_.end()) {
+        feedback = it->second;
+        has_feedback = true;
+      }
+    }
+
+    if (ImGui::BeginTable("EdgeFeedbackTable", 2,
+                          ImGuiTableFlags_SizingStretchProp |
+                              ImGuiTableFlags_NoSavedSettings)) {
+      ImGui::TableSetupColumn("Field", ImGuiTableColumnFlags_WidthFixed,
+                              118.0f);
+      ImGui::TableSetupColumn("Value", ImGuiTableColumnFlags_WidthStretch,
+                              1.0f);
+
+      ImGui::TableNextRow();
+      ImGui::TableSetColumnIndex(0);
+      ImGui::TextDisabled("Session");
+      ImGui::TableSetColumnIndex(1);
+      if (selected_target == 0) {
+        ImGui::TextDisabled("Not selected");
+      } else {
+        ImGui::Text("%u", selected_target);
+      }
+
+      ImGui::TableNextRow();
+      ImGui::TableSetColumnIndex(0);
+      ImGui::TextDisabled("Link");
+      ImGui::TableSetColumnIndex(1);
+      if (target_ready) {
+        ImGui::TextColored(ImVec4(0.35f, 0.80f, 0.50f, 1.0f), "Ready");
+      } else {
+        ImGui::TextColored(ImVec4(0.95f, 0.65f, 0.25f, 1.0f), "Not ready");
+      }
+
+      ImGui::TableNextRow();
+      ImGui::TableSetColumnIndex(0);
+      ImGui::TextDisabled("Feedback seq");
+      ImGui::TableSetColumnIndex(1);
+      if (has_feedback) {
+        ImGui::Text("%llu",
+                    static_cast<unsigned long long>(feedback.envelope_seq));
+      } else {
+        ImGui::TextDisabled("Waiting");
+      }
+
+      ImGui::TableNextRow();
+      ImGui::TableSetColumnIndex(0);
+      ImGui::TextDisabled("Gear");
+      ImGui::TableSetColumnIndex(1);
+      ImGui::TextUnformatted(
+          has_feedback ? VehicleGearText(feedback.state.active_gear) : "-");
+
+      ImGui::TableNextRow();
+      ImGui::TableSetColumnIndex(0);
+      ImGui::TextDisabled("Last drive seq");
+      ImGui::TableSetColumnIndex(1);
+      if (has_feedback) {
+        ImGui::Text("%llu", static_cast<unsigned long long>(
+                                feedback.state.last_received_drive_seq));
+      } else {
+        ImGui::TextUnformatted("-");
+      }
+
+      ImGui::TableNextRow();
+      ImGui::TableSetColumnIndex(0);
+      ImGui::TextDisabled("Watchdog");
+      ImGui::TableSetColumnIndex(1);
+      if (!has_feedback) {
+        ImGui::TextUnformatted("-");
+      } else if (feedback.state.watchdog_stopped) {
+        ImGui::TextColored(ImVec4(0.95f, 0.35f, 0.35f, 1.0f), "Stopped");
+      } else {
+        ImGui::TextColored(ImVec4(0.35f, 0.80f, 0.50f, 1.0f), "Active");
+      }
+
+      ImGui::TableNextRow();
+      ImGui::TableSetColumnIndex(0);
+      ImGui::TextDisabled("Updated");
+      ImGui::TableSetColumnIndex(1);
+      if (has_feedback) {
+        const auto now = std::chrono::steady_clock::now();
+        const auto age = now >= feedback.updated_at
+                             ? now - feedback.updated_at
+                             : std::chrono::steady_clock::duration::zero();
+        const auto age_ms =
+            std::chrono::duration_cast<std::chrono::milliseconds>(age).count();
+        ImGui::Text("%lld ms ago", static_cast<long long>(age_ms));
+      } else {
+        ImGui::TextUnformatted("-");
+      }
+
+      ImGui::EndTable();
+    }
+  }
+
+  void ClearVehicleInput() {
+    vehicle_keyboard_input_ = rtc_console::VehicleControlInput();
+    vehicle_gamepad_input_ = rtc_console::VehicleControlInput();
+    vehicle_input_ = rtc_console::VehicleControlInput();
+    vehicle_keyboard_active_ = false;
+    vehicle_gamepad_active_ = false;
+  }
+
+  void SetVehicleEmergencyStop() {
+    vehicle_keyboard_input_ = rtc_console::VehicleControlInput();
+    vehicle_gamepad_input_ = rtc_console::VehicleControlInput();
+    vehicle_input_ = rtc_console::VehicleControlInput();
+    vehicle_input_.emergency_stop = true;
+    vehicle_keyboard_active_ = false;
+    vehicle_gamepad_active_ = false;
+  }
+
+  void AdjustVehicleThrottle(float delta) {
+    const float previous = vehicle_throttle_;
+    vehicle_throttle_ =
+        rtc_console::ClampVehicleThrottle(vehicle_throttle_ + delta);
+    if (vehicle_throttle_ != previous) {
+      std::ostringstream oss;
+      oss << "Vehicle speed set to " << vehicle_throttle_;
+      AppendLog(oss.str());
+    }
+  }
+
+  void UpdateVehicleInputFromKeyboard() {
+    const ImGuiIO& io = ImGui::GetIO();
+    if (io.WantTextInput) {
+      if (vehicle_keyboard_active_) {
+        SetVehicleEmergencyStop();
+        SendVehicleDriveCommand(true);
+        ClearVehicleInput();
+        vehicle_control_enabled_ = false;
+      }
+      return;
+    }
+
+    if (ImGui::IsKeyPressed(ImGuiKey_Equal, true)) {
+      AdjustVehicleThrottle(kVehicleThrottleStep);
+    }
+    if (ImGui::IsKeyPressed(ImGuiKey_Minus, true)) {
+      AdjustVehicleThrottle(-kVehicleThrottleStep);
+    }
+    if (ImGui::IsKeyPressed(ImGuiKey_X, false)) {
+      SetVehicleEmergencyStop();
+      SendVehicleDriveCommand(true);
+      ClearVehicleInput();
+      vehicle_control_enabled_ = false;
+      return;
+    }
+    if (ImGui::IsKeyPressed(ImGuiKey_L, false)) {
+      ToggleYolo();
+    }
+    if (ImGui::IsKeyPressed(ImGuiKey_K, false)) {
+      Toggle2DView();
+    }
+
+    const bool forward = ImGui::IsKeyDown(ImGuiKey_W);
+    const bool reverse = ImGui::IsKeyDown(ImGuiKey_S);
+    const bool left = ImGui::IsKeyDown(ImGuiKey_A);
+    const bool right = ImGui::IsKeyDown(ImGuiKey_D);
+    const bool emergency_stop = ImGui::IsKeyDown(ImGuiKey_Space);
+    const bool any_key =
+        forward || reverse || left || right || emergency_stop;
+    if (!any_key) {
+      if (vehicle_keyboard_active_) {
+        vehicle_keyboard_input_ = rtc_console::VehicleControlInput();
+        vehicle_keyboard_active_ = false;
+        MergeVehicleInputs();
+        SendVehicleDriveCommand(true);
+        vehicle_control_enabled_ = vehicle_gamepad_active_;
+      }
+      return;
+    }
+
+    vehicle_keyboard_input_.forward = forward;
+    vehicle_keyboard_input_.reverse = reverse;
+    vehicle_keyboard_input_.left = left;
+    vehicle_keyboard_input_.right = right;
+    vehicle_keyboard_input_.emergency_stop = emergency_stop;
+    vehicle_keyboard_active_ = true;
+    vehicle_control_enabled_ = true;
+  }
+
+  float NormalizeGamepadAxis(Sint16 value) const {
+    const float normalized =
+        value < 0 ? static_cast<float>(value) / 32768.0f
+                  : static_cast<float>(value) / 32767.0f;
+    return std::fabs(normalized) < kGamepadAxisDeadzone ? 0.0f : normalized;
+  }
+
+  float NormalizeGamepadTrigger(Sint16 value) const {
+    const float normalized =
+        value <= 0 ? 0.0f : static_cast<float>(value) / 32767.0f;
+    return normalized < kGamepadTriggerThreshold ? 0.0f : normalized;
+  }
+
+  void CloseGamepad() {
+    if (gamepad_) {
+      SDL_CloseGamepad(gamepad_);
+      gamepad_ = nullptr;
+    }
+  }
+
+  bool EnsureGamepad() {
+    if (gamepad_ && SDL_GamepadConnected(gamepad_)) {
+      return true;
+    }
+    CloseGamepad();
+
+    int count = 0;
+    SDL_JoystickID* gamepads = SDL_GetGamepads(&count);
+    if (!gamepads || count <= 0) {
+      if (gamepads) {
+        SDL_free(gamepads);
+      }
+      return false;
+    }
+
+    gamepad_ = SDL_OpenGamepad(gamepads[0]);
+    SDL_free(gamepads);
+    if (!gamepad_) {
+      return false;
+    }
+
+    const char* name = SDL_GetGamepadName(gamepad_);
+    AppendLog(std::string("Gamepad connected: ") +
+              (name ? name : "unknown"));
+    return true;
+  }
+
+  bool IsGamepadButtonDown(SDL_GamepadButton button) const {
+    return gamepad_ && SDL_GetGamepadButton(gamepad_, button);
+  }
+
+  void UpdateVehicleInputFromGamepad() {
+    if (!EnsureGamepad()) {
+      last_gamepad_x_down_ = false;
+      last_gamepad_b_down_ = false;
+      const bool drive_was_active = vehicle_gamepad_active_;
+      const bool lateral_was_active = gamepad_dog_actions_.lateral_active();
+      const bool lateral_stopped = gamepad_dog_actions_.StopForDisconnect(
+          [this](vts_rtc::vehicle::DogActionType action, float speed,
+                 bool log_success) {
+            return SendVehicleDogAction(action, speed, log_success);
+          });
+      if (vehicle_gamepad_active_) {
+        vehicle_gamepad_input_ = rtc_console::VehicleControlInput();
+        vehicle_gamepad_active_ = false;
+        MergeVehicleInputs();
+        SendVehicleDriveCommand(true);
+        vehicle_control_enabled_ = vehicle_keyboard_active_;
+      }
+      if (drive_was_active ||
+          (lateral_was_active && lateral_stopped)) {
+        AppendLog("Gamepad disconnected; gamepad input cleared");
+      }
+      return;
+    }
+
+    const bool dpad_up =
+        IsGamepadButtonDown(SDL_GAMEPAD_BUTTON_DPAD_UP);
+    const bool dpad_down =
+        IsGamepadButtonDown(SDL_GAMEPAD_BUTTON_DPAD_DOWN);
+    const bool dpad_left =
+        IsGamepadButtonDown(SDL_GAMEPAD_BUTTON_DPAD_LEFT);
+    const bool dpad_right =
+        IsGamepadButtonDown(SDL_GAMEPAD_BUTTON_DPAD_RIGHT);
+    const bool stand =
+        IsGamepadButtonDown(SDL_GAMEPAD_BUTTON_NORTH);
+    const bool lie_down =
+        IsGamepadButtonDown(SDL_GAMEPAD_BUTTON_SOUTH);
+    const bool yolo_toggle =
+        IsGamepadButtonDown(SDL_GAMEPAD_BUTTON_WEST);
+    const bool toggle_2d =
+        IsGamepadButtonDown(SDL_GAMEPAD_BUTTON_EAST);
+    const bool brake =
+        IsGamepadButtonDown(SDL_GAMEPAD_BUTTON_LEFT_SHOULDER) ||
+        IsGamepadButtonDown(SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER);
+    const float rotation =
+        NormalizeGamepadAxis(SDL_GetGamepadAxis(gamepad_,
+                                                SDL_GAMEPAD_AXIS_RIGHTX));
+    const float speed_up =
+        NormalizeGamepadTrigger(SDL_GetGamepadAxis(gamepad_,
+                                                   SDL_GAMEPAD_AXIS_RIGHT_TRIGGER));
+    const float speed_down =
+        NormalizeGamepadTrigger(SDL_GetGamepadAxis(gamepad_,
+                                                   SDL_GAMEPAD_AXIS_LEFT_TRIGGER));
+    const uint64_t now_ms = SteadyTimeMs();
+    if (yolo_toggle && !last_gamepad_x_down_) {
+      ToggleYolo();
+    }
+    last_gamepad_x_down_ = yolo_toggle;
+    if (toggle_2d && !last_gamepad_b_down_) {
+      Toggle2DView();
+    }
+    last_gamepad_b_down_ = toggle_2d;
+    if (speed_up > 0.0f &&
+        now_ms - last_gamepad_throttle_change_ms_ >=
+            kGamepadThrottleRepeatMs) {
+      AdjustVehicleThrottle(kVehicleThrottleStep);
+      last_gamepad_throttle_change_ms_ = now_ms;
+    }
+    if (speed_down > 0.0f &&
+        now_ms - last_gamepad_throttle_change_ms_ >=
+            kGamepadThrottleRepeatMs) {
+      AdjustVehicleThrottle(-kVehicleThrottleStep);
+      last_gamepad_throttle_change_ms_ = now_ms;
+    }
+
+    const bool emergency_stop = brake || vehicle_keyboard_input_.emergency_stop;
+    gamepad_dog_actions_.Update(
+        dpad_left && !emergency_stop, dpad_right && !emergency_stop,
+        stand, lie_down, vehicle_throttle_, now_ms,
+        [this](vts_rtc::vehicle::DogActionType action, float speed,
+               bool log_success) {
+          return SendVehicleDogAction(action, speed, log_success);
+        });
+
+    const bool active =
+        dpad_up || dpad_down || brake || rotation != 0.0f;
+    if (!active) {
+      if (vehicle_gamepad_active_) {
+        vehicle_gamepad_input_ = rtc_console::VehicleControlInput();
+        vehicle_gamepad_active_ = false;
+        MergeVehicleInputs();
+        SendVehicleDriveCommand(true);
+        vehicle_control_enabled_ = vehicle_keyboard_active_;
+      }
+      return;
+    }
+
+    vehicle_gamepad_input_ = rtc_console::VehicleControlInput();
+    vehicle_gamepad_input_.forward = dpad_up && !dpad_down;
+    vehicle_gamepad_input_.reverse = dpad_down && !dpad_up;
+    vehicle_gamepad_input_.left = rotation < 0.0f;
+    vehicle_gamepad_input_.right = rotation > 0.0f;
+    vehicle_gamepad_input_.emergency_stop = brake;
+    vehicle_gamepad_active_ = true;
+    vehicle_control_enabled_ = true;
+  }
+
+  void ToggleYolo() {
+    if (yolo_toggle_pending_) {
+      AppendLog("YOLO toggle skipped: waiting for edge response");
+      return;
+    }
+    if (!yolo_status_known_) {
+      AppendLog("YOLO toggle waiting for edge status");
+      yolo_toggle_queued_.store(true);
+      MaybeQueryYoloStatus(SteadyTimeMs(), true);
+      return;
+    }
+    const bool target_enabled = !yolo_enabled_;
+    if (SendYoloControl(vts_rtc::vision::YoloControlType::SetEnabled,
+                        target_enabled)) {
+      yolo_toggle_pending_ = true;
+      if (!target_enabled) {
+        yolo_enabled_ = false;
+        ClearVisionDetectionOverlays();
+      }
+      AppendLog(std::string("YOLO toggle requested: ") +
+                (target_enabled ? "on" : "off"));
+    }
+  }
+
+  void Toggle2DView() {
+    render_2d_view_ = !render_2d_view_;
+    AppendLog(render_2d_view_
+                  ? "Video view switched to 2D using left camera"
+                  : "Video view switched to stereo");
+  }
+
+  bool SendYoloControl(vts_rtc::vision::YoloControlType type, bool enabled) {
+    const RtcSessionId target = vehicle_control_targets_.selected_target();
+    if (target == 0 || !vehicle_control_targets_.selected_target_ready()) {
+      AppendLog("YOLO control skipped: select a ready vehicle target");
+      return false;
+    }
+    const auto encoded = vts_rtc::vision::EncodeYoloControl(
+        yolo_control_seq_++, type, enabled);
+    if (!encoded) {
+      AppendLog(std::string("YOLO control encode failed: ") +
+                encoded.error_message);
+      return false;
+    }
+    const RtcErrorCode code = RtcSendData(
+        target, vts_rtc::vision::kYoloControlChannelLabel,
+        reinterpret_cast<const char*>(encoded.payload.data()),
+        encoded.payload.size());
+    if (code != RtcErrorCode::OK) {
+      AppendLogWithCode("RtcSendData(vision.yolo_control.v1)", code);
+      return false;
+    }
+    return true;
+  }
+
+  void MaybeQueryYoloStatus(uint64_t now_ms, bool force = false) {
+    if (yolo_status_known_ ||
+        (!force && now_ms - last_yolo_status_query_ms_ <
+                       kYoloStatusRetryMs)) {
+      return;
+    }
+    const RtcSessionId target = vehicle_control_targets_.selected_target();
+    if (target == 0 || !vehicle_control_targets_.selected_target_ready()) {
+      return;
+    }
+    last_yolo_status_query_ms_ = now_ms;
+    if (!SendYoloControl(vts_rtc::vision::YoloControlType::QueryStatus,
+                         false)) {
+      return;
+    }
+    AppendLog("YOLO status query sent");
+  }
+
+  void MergeVehicleInputs() {
+    if (vehicle_keyboard_input_.emergency_stop) {
+      vehicle_input_ = vehicle_keyboard_input_;
+      return;
+    }
+    if (vehicle_gamepad_active_) {
+      vehicle_input_ = vehicle_gamepad_input_;
+      return;
+    }
+    if (vehicle_keyboard_active_) {
+      vehicle_input_ = vehicle_keyboard_input_;
+      return;
+    }
+    vehicle_input_ = rtc_console::VehicleControlInput();
+  }
+
+  vts_rtc::vehicle::DriveCommand CurrentVehicleDriveCommand() const {
+    rtc_console::VehicleControlInput input = vehicle_input_;
+    input.throttle = vehicle_throttle_;
+    return rtc_console::MakeVehicleDriveCommand(input);
+  }
+
+  bool IsSameVehicleCommand(
+      const vts_rtc::vehicle::DriveCommand& lhs,
+      const vts_rtc::vehicle::DriveCommand& rhs) const {
+    return lhs.drive_direction == rhs.drive_direction &&
+           lhs.steering_direction == rhs.steering_direction &&
+           lhs.throttle == rhs.throttle && lhs.brake == rhs.brake;
+  }
+
+  void TickVehicleControl(uint64_t now_ms) {
+    if (!vehicle_control_enabled_) {
+      return;
+    }
+    if (!vehicle_control_targets_.selected_target_ready()) {
+      return;
+    }
+    if (now_ms - last_vehicle_control_sent_ms_ < kVehicleDriveIntervalMs) {
+      return;
+    }
+    last_vehicle_control_sent_ms_ = now_ms;
+    SendVehicleDriveCommand(false);
+  }
+
+  bool SendVehicleDriveCommand(bool force_log) {
+    const vts_rtc::vehicle::DriveCommand command =
+        CurrentVehicleDriveCommand();
+    if (!gamepad_dog_actions_.AllowsDriveCommand(command.brake > 0.0f)) {
+      return false;
+    }
+    const RtcSessionId target =
+        vehicle_control_targets_.selected_target();
+    if (target == 0) {
+      if (force_log) {
+        AppendLog("Vehicle control skipped: select a vehicle target");
+      }
+      return false;
+    }
+    if (!vehicle_control_targets_.selected_target_ready()) {
+      if (force_log) {
+        AppendLog("Vehicle control skipped: selected target is not ready");
+      }
+      return false;
+    }
+
+    const vts_rtc::vehicle::EncodeResult encoded =
+        vts_rtc::vehicle::EncodeDriveCommand(vehicle_control_seq_++, command);
+    if (!encoded) {
+      AppendLog(std::string("Vehicle control encode failed: ") +
+                encoded.error_message);
+      return false;
+    }
+
+    const RtcErrorCode code = RtcSendData(
+        target, vts_rtc::vehicle::kVehicleControlChannelLabel,
+        reinterpret_cast<const char*>(encoded.payload.data()),
+        encoded.payload.size());
+    const bool ok = code == RtcErrorCode::OK;
+    const bool command_changed =
+        !has_last_vehicle_command_ ||
+        !IsSameVehicleCommand(command, last_vehicle_command_);
+    if (!ok) {
+      const uint64_t now_ms = SteadyTimeMs();
+      if (force_log || now_ms - last_vehicle_send_error_log_ms_ >= 1000) {
+        AppendLogWithCode("RtcSendData(vehicle.control.v1)", code);
+        last_vehicle_send_error_log_ms_ = now_ms;
+      }
+      return false;
+    }
+
+    if (force_log || command_changed) {
+      std::ostringstream oss;
+      oss << "Vehicle control sent to " << target
+          << " drive=" << DriveDirectionText(command.drive_direction)
+          << " steering=" << SteeringDirectionText(command.steering_direction)
+          << " throttle=" << command.throttle
+          << " brake=" << command.brake;
+      AppendLog(oss.str());
+    }
+    last_vehicle_command_ = command;
+    has_last_vehicle_command_ = true;
+    return true;
+  }
+
+  bool SendVehicleDogAction(vts_rtc::vehicle::DogActionType action,
+                            float speed,
+                            bool log_success = true) {
+    const RtcSessionId target =
+        vehicle_control_targets_.selected_target();
+    if (target == 0) {
+      AppendLog("Dog action skipped: select a vehicle target");
+      return false;
+    }
+    if (!vehicle_control_targets_.selected_target_ready()) {
+      AppendLog("Dog action skipped: selected target is not ready");
+      return false;
+    }
+
+    vts_rtc::vehicle::DogAction dog_action;
+    dog_action.request_id = vehicle_event_request_id_++;
+    dog_action.action = action;
+    dog_action.speed = speed;
+    const vts_rtc::vehicle::EncodeResult encoded =
+        vts_rtc::vehicle::EncodeDogAction(vehicle_control_seq_++, dog_action);
+    if (!encoded) {
+      AppendLog(std::string("Dog action encode failed: ") +
+                encoded.error_message);
+      return false;
+    }
+
+    const RtcErrorCode code = RtcSendData(
+        target, vts_rtc::vehicle::kVehicleEventChannelLabel,
+        reinterpret_cast<const char*>(encoded.payload.data()),
+        encoded.payload.size());
+    if (code != RtcErrorCode::OK) {
+      AppendLogWithCode("RtcSendData(vehicle.event.v1 dog_action)", code);
+      return false;
+    }
+
+    if (log_success) {
+      AppendLog(std::string("Dog action queued: ") + DogActionText(action));
+    }
+    vehicle_event_acks_.TrackDogAction(dog_action.request_id, action,
+                                       log_success);
+    return true;
+  }
+
+  bool IsFrameVisible(const VideoFrameView& frame) const {
+    return frame.source_id == kExternalVideoSource;
+  }
+
+  void DrawVideoPanel() {
+    const ImGuiWindowFlags window_flags =
+        ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoCollapse |
+        ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoBringToFrontOnFocus;
+    ImGui::SetNextWindowPos(ImVec2(panel_left_, video_panel_top_), ImGuiCond_Always);
+    ImGui::SetNextWindowSize(ImVec2(panel_width_, video_panel_height_),
+                             ImGuiCond_Always);
+
+    ImGui::Begin("Video Preview", nullptr, window_flags);
+
+    if (ImGui::Button(render_lr_pixel_interleave_
+                          ? "LR Pixel Interleave: On"
+                          : "LR Pixel Interleave: Off")) {
+      render_lr_pixel_interleave_ = !render_lr_pixel_interleave_;
+    }
+    ImGui::SameLine();
+    ImGui::TextDisabled(render_2d_view_
+                            ? "View: 2D (left camera duplicated)"
+                            : "View: Stereo");
+    ImGui::SameLine();
+    ImGui::TextDisabled("| Double-click a frame for full screen");
+
+    ImGui::Separator();
+
+    std::vector<std::shared_ptr<VideoFrameView>> frame_snapshot;
+    {
+      std::lock_guard<std::mutex> lock(video_mutex_);
+      for (const auto& item : remote_video_frames_by_source_) {
+        if (item.second && IsFrameVisible(*item.second)) {
+          frame_snapshot.push_back(item.second);
+        }
+      }
+    }
+
+    if (frame_snapshot.empty()) {
+      ImGui::TextUnformatted("Waiting for binocular video frame...");
+      ImGui::End();
+      return;
+    }
+
+    std::sort(frame_snapshot.begin(), frame_snapshot.end(),
+              [](const std::shared_ptr<VideoFrameView>& a,
+                 const std::shared_ptr<VideoFrameView>& b) {
+                return a->stream_key < b->stream_key;
+              });
+
+    const ImGuiStyle& style = ImGui::GetStyle();
+    const ImVec2 panel_avail = ImGui::GetContentRegionAvail();
+
+    if (frame_snapshot.size() == 1) {
+      const ImVec2 start_pos = ImGui::GetCursorPos();
+      const float max_box_width =
+          std::max(1.0f, panel_avail.x - kVideoCardPadding * 2.0f);
+      const float max_box_height =
+          std::max(1.0f, panel_avail.y - kVideoCardPadding * 2.0f);
+      const ImVec2 video_box_size =
+          ComputeVideoBoxSize(*frame_snapshot.front(), max_box_width, max_box_height);
+      const float y_offset =
+          std::max(0.0f, (panel_avail.y - video_box_size.y) * 0.5f);
+      ImGui::SetCursorPosY(start_pos.y + y_offset);
+      DrawSingleVideoFrame(*frame_snapshot.front(), max_box_width, max_box_height,
+                           panel_avail.x);
+      ImGui::End();
+      return;
+    }
+
+    const int columns = 2;
+    const int rows =
+        static_cast<int>((frame_snapshot.size() + static_cast<size_t>(columns) - 1) /
+                         static_cast<size_t>(columns));
+    const float cell_width =
+        (panel_avail.x - style.ItemSpacing.x * static_cast<float>(columns - 1)) /
+        static_cast<float>(columns);
+    const float max_by_width =
+        std::max(1.0f, cell_width - style.CellPadding.x * 2.0f - 12.0f);
+    const float max_by_height = std::max(
+        1.0f, (panel_avail.y - style.ItemSpacing.y * static_cast<float>(rows - 1)) /
+                  static_cast<float>(rows) -
+                  style.CellPadding.y * 2.0f - 12.0f);
+    const float row_height =
+        std::max(1.0f, max_by_height + style.CellPadding.y * 2.0f + 12.0f);
+    if (ImGui::BeginTable("VideoTable", columns,
+                          ImGuiTableFlags_SizingStretchSame |
+                              ImGuiTableFlags_RowBg | ImGuiTableFlags_Borders,
+                          ImVec2(0.0f, 0.0f))) {
+      for (size_t i = 0; i < frame_snapshot.size(); ++i) {
+        if (static_cast<int>(i % static_cast<size_t>(columns)) == 0) {
+          ImGui::TableNextRow(ImGuiTableRowFlags_None, row_height);
+        }
+        ImGui::TableSetColumnIndex(
+            static_cast<int>(i % static_cast<size_t>(columns)));
+        DrawSingleVideoFrame(*frame_snapshot[i], max_by_width, max_by_height,
+                             cell_width);
+      }
+      ImGui::EndTable();
+    }
+
+    ImGui::End();
+  }
+
+  ImVec2 ComputeVideoBoxSize(const VideoFrameView& frame,
+                             float max_width,
+                             float max_height) const {
+    const float clamped_max_width = std::max(1.0f, max_width);
+    const float clamped_max_height = std::max(1.0f, max_height);
+
+    float aspect = 1.0f;
+    if (frame.width > 0 && frame.height > 0) {
+      aspect = static_cast<float>(frame.width) / static_cast<float>(frame.height);
+      if (aspect <= 0.0f) {
+        aspect = 1.0f;
+      }
+    }
+
+    float box_width = clamped_max_width;
+    float box_height = box_width / aspect;
+    if (box_height > clamped_max_height) {
+      box_height = clamped_max_height;
+      box_width = box_height * aspect;
+    }
+
+    box_width = std::max(1.0f, std::min(box_width, clamped_max_width));
+    box_height = std::max(1.0f, std::min(box_height, clamped_max_height));
+    return ImVec2(box_width, box_height);
+  }
+
+  void DrawSingleVideoFrame(const VideoFrameView& frame,
+                            float max_box_width,
+                            float max_box_height,
+                            float content_width) {
+    const ImVec2 video_box_size =
+        ComputeVideoBoxSize(frame, max_box_width, max_box_height);
+    const float start_x = ImGui::GetCursorPosX();
+    const float x_offset = std::max(0.0f, (content_width - video_box_size.x) * 0.5f);
+    if (x_offset > 0.0f) {
+      ImGui::SetCursorPosX(start_x + x_offset);
+    }
+    DrawVideoFrameBox(frame, video_box_size, false);
+  }
+
+  void DrawVideoFrameBox(const VideoFrameView& frame,
+                         const ImVec2& requested_box_size,
+                         bool fullscreen_mode) {
+    const ImVec2 box_size(std::max(1.0f, requested_box_size.x),
+                          std::max(1.0f, requested_box_size.y));
+
+    ImGui::PushID(frame.stream_key.c_str());
+    ImGui::InvisibleButton(fullscreen_mode ? "video_frame_fullscreen"
+                                           : "video_frame_preview",
+                           box_size);
+    const bool hovered = ImGui::IsItemHovered();
+    const bool double_clicked =
+        hovered && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left);
+    const ImVec2 box_min = ImGui::GetItemRectMin();
+    const ImVec2 box_max = ImGui::GetItemRectMax();
+    ImGui::PopID();
+
+    if (double_clicked) {
+      if (fullscreen_mode) {
+        CloseFullscreenVideo();
+      } else {
+        OpenFullscreenVideo(frame.stream_key);
+      }
+    }
+
+    ImDrawList* draw_list = ImGui::GetWindowDrawList();
+    draw_list->AddRectFilled(box_min, box_max, IM_COL32(0, 0, 0, 255));
+
+    float draw_width = box_size.x;
+    float draw_height = box_size.y;
+    if (frame.width > 0 && frame.height > 0) {
+      const float src_aspect =
+          static_cast<float>(frame.width) / static_cast<float>(frame.height);
+      const float box_aspect = box_size.x / box_size.y;
+      if (src_aspect > box_aspect) {
+        draw_height = box_size.x / src_aspect;
+      } else {
+        draw_width = box_size.y * src_aspect;
+      }
+    }
+
+    int render_width_pixels = 0;
+    int render_height_pixels = 0;
+    if (render_lr_pixel_interleave_) {
+      const ImGuiIO& io = ImGui::GetIO();
+      const float fb_scale_x =
+          io.DisplayFramebufferScale.x > 0.0f ? io.DisplayFramebufferScale.x : 1.0f;
+      const float fb_scale_y =
+          io.DisplayFramebufferScale.y > 0.0f ? io.DisplayFramebufferScale.y : 1.0f;
+      render_width_pixels =
+          std::max(1, static_cast<int>(std::lround(draw_width * fb_scale_x)));
+      render_height_pixels =
+          std::max(1, static_cast<int>(std::lround(draw_height * fb_scale_y)));
+      draw_width = static_cast<float>(render_width_pixels) / fb_scale_x;
+      draw_height = static_cast<float>(render_height_pixels) / fb_scale_y;
+    }
+
+    UpdateTextureFromFrame(frame, render_width_pixels, render_height_pixels);
+
+    const auto tex_it = video_textures_.find(frame.stream_key);
+    if (tex_it == video_textures_.end() || tex_it->second.texture == 0) {
+      draw_list->AddRect(box_min, box_max,
+                         hovered || fullscreen_mode
+                             ? IM_COL32(90, 145, 230, 255)
+                             : IM_COL32(80, 80, 80, 255));
+      return;
+    }
+
+    const float offset_x = (box_size.x - draw_width) * 0.5f;
+    const float offset_y = (box_size.y - draw_height) * 0.5f;
+    const ImVec2 image_min(box_min.x + offset_x, box_min.y + offset_y);
+    const ImVec2 image_max(image_min.x + draw_width, image_min.y + draw_height);
+    draw_list->PushClipRect(box_min, box_max, true);
+    draw_list->AddImage((ImTextureID)(intptr_t)tex_it->second.texture, image_min,
+                        image_max, ImVec2(0, 0), ImVec2(1, 1));
+    DrawVisionDetectionOverlay(frame, image_min, image_max, draw_list,
+                               tex_it->second.uploaded_with_lr_interleave,
+                               tex_it->second.uploaded_as_2d);
+    draw_list->PopClipRect();
+    draw_list->AddRect(box_min, box_max,
+                       hovered || fullscreen_mode
+                           ? IM_COL32(90, 145, 230, 255)
+                           : IM_COL32(80, 80, 80, 255));
+
+    std::ostringstream title;
+    title << "sid=" << frame.remote_sessionid << "  " << frame.source_id << "  "
+          << frame.width << "x" << frame.height;
+    const std::string title_text = title.str();
+    const float overlay_height = ImGui::GetTextLineHeight() + kVideoOverlayPadding * 2.0f;
+    const ImVec2 overlay_max(box_max.x, box_min.y + overlay_height);
+    draw_list->AddRectFilled(box_min, overlay_max, IM_COL32(0, 0, 0, 170));
+    draw_list->PushClipRect(box_min, overlay_max, true);
+    draw_list->AddText(
+        ImVec2(box_min.x + kVideoOverlayPadding, box_min.y + kVideoOverlayPadding),
+        IM_COL32(235, 235, 235, 255), title_text.c_str());
+    draw_list->PopClipRect();
+
+    if (fullscreen_mode || hovered) {
+      const char* hint_text = fullscreen_mode
+                                  ? "Double-click or press Esc to exit full screen"
+                                  : "Double-click to view full screen";
+      const float hint_height =
+          ImGui::GetTextLineHeight() + kVideoOverlayPadding * 2.0f;
+      const ImVec2 hint_min(box_min.x, box_max.y - hint_height);
+      draw_list->AddRectFilled(hint_min, box_max, IM_COL32(0, 0, 0, 148));
+      draw_list->PushClipRect(hint_min, box_max, true);
+      draw_list->AddText(
+          ImVec2(hint_min.x + kVideoOverlayPadding,
+                 hint_min.y + kVideoOverlayPadding),
+          IM_COL32(235, 235, 235, 255), hint_text);
+      draw_list->PopClipRect();
+    }
+  }
+
+  bool DetectionToNormalizedRect(
+      const vts_rtc::vision::FrameDetections& frame_detections,
+      const vts_rtc::vision::Detection& detection,
+      const VideoFrameView& frame,
+      NormalizedRect* rect) const {
+    if (!rect) {
+      return false;
+    }
+
+    float left = 0.0f;
+    float top = 0.0f;
+    float right = 0.0f;
+    float bottom = 0.0f;
+
+    if (frame_detections.coord_type ==
+        vts_rtc::vision::CoordType::NormU16Xywh) {
+      left = static_cast<float>(detection.x) / 65535.0f;
+      top = static_cast<float>(detection.y) / 65535.0f;
+      right =
+          static_cast<float>(std::min<uint64_t>(
+              static_cast<uint64_t>(detection.x) + detection.w, 65535u)) /
+          65535.0f;
+      bottom =
+          static_cast<float>(std::min<uint64_t>(
+              static_cast<uint64_t>(detection.y) + detection.h, 65535u)) /
+          65535.0f;
+    } else if (frame_detections.coord_type ==
+               vts_rtc::vision::CoordType::NormU16Xyxy) {
+      left = static_cast<float>(detection.x) / 65535.0f;
+      top = static_cast<float>(detection.y) / 65535.0f;
+      right = static_cast<float>(detection.w) / 65535.0f;
+      bottom = static_cast<float>(detection.h) / 65535.0f;
+    } else if (frame_detections.coord_type ==
+               vts_rtc::vision::CoordType::PixelI32Xywh) {
+      const float source_width = static_cast<float>(
+          frame_detections.frame_width > 0 ? frame_detections.frame_width
+                                           : frame.width);
+      const float source_height = static_cast<float>(
+          frame_detections.frame_height > 0 ? frame_detections.frame_height
+                                            : frame.height);
+      if (source_width <= 0.0f || source_height <= 0.0f) {
+        return false;
+      }
+      left = static_cast<float>(detection.x) / source_width;
+      top = static_cast<float>(detection.y) / source_height;
+      right = static_cast<float>(detection.x + detection.w) / source_width;
+      bottom = static_cast<float>(detection.y + detection.h) / source_height;
+    } else {
+      return false;
+    }
+
+    if (right < left) {
+      std::swap(left, right);
+    }
+    if (bottom < top) {
+      std::swap(top, bottom);
+    }
+
+    left = std::max(0.0f, std::min(left, 1.0f));
+    top = std::max(0.0f, std::min(top, 1.0f));
+    right = std::max(0.0f, std::min(right, 1.0f));
+    bottom = std::max(0.0f, std::min(bottom, 1.0f));
+    if (right <= left || bottom <= top) {
+      return false;
+    }
+
+    rect->left = left;
+    rect->top = top;
+    rect->right = right;
+    rect->bottom = bottom;
+    return true;
+  }
+
+  bool NormalizedRectInImage(const NormalizedRect& source_rect,
+                             const ImVec2& image_min,
+                             const ImVec2& image_max,
+                             ImVec2* rect_min,
+                             ImVec2* rect_max) const {
+    if (!rect_min || !rect_max || image_max.x <= image_min.x ||
+        image_max.y <= image_min.y || source_rect.right <= source_rect.left ||
+        source_rect.bottom <= source_rect.top) {
+      return false;
+    }
+
+    const float image_width = image_max.x - image_min.x;
+    const float image_height = image_max.y - image_min.y;
+    const float left = std::max(0.0f, std::min(source_rect.left, 1.0f));
+    const float top = std::max(0.0f, std::min(source_rect.top, 1.0f));
+    const float right = std::max(0.0f, std::min(source_rect.right, 1.0f));
+    const float bottom = std::max(0.0f, std::min(source_rect.bottom, 1.0f));
+    if (right <= left || bottom <= top) {
+      return false;
+    }
+
+    rect_min->x = image_min.x + left * image_width;
+    rect_min->y = image_min.y + top * image_height;
+    rect_max->x = image_min.x + right * image_width;
+    rect_max->y = image_min.y + bottom * image_height;
+    return true;
+  }
+
+  bool MapSideBySideRectToInterleavedEye(const NormalizedRect& source_rect,
+                                         bool left_eye,
+                                         NormalizedRect* eye_rect) const {
+    if (!eye_rect || source_rect.right <= source_rect.left ||
+        source_rect.bottom <= source_rect.top) {
+      return false;
+    }
+
+    const float source_half_left = left_eye ? 0.0f : 0.5f;
+    const float source_half_right = left_eye ? 0.5f : 1.0f;
+    const float overlap_left = std::max(source_rect.left, source_half_left);
+    const float overlap_right = std::min(source_rect.right, source_half_right);
+    if (overlap_right <= overlap_left) {
+      return false;
+    }
+
+    eye_rect->left = (overlap_left - source_half_left) * 2.0f;
+    eye_rect->right = (overlap_right - source_half_left) * 2.0f;
+    eye_rect->top = source_rect.top;
+    eye_rect->bottom = source_rect.bottom;
+    return eye_rect->right > eye_rect->left && eye_rect->bottom > eye_rect->top;
+  }
+
+  void DrawInterleavedFilledRect(ImDrawList* draw_list,
+                                const ImVec2& area_min,
+                                const ImVec2& area_max,
+                                const ImVec2& image_min,
+                                const ImVec2& image_max,
+                                int column_phase,
+                                ImU32 color) const {
+    if (!draw_list || area_max.x <= area_min.x || area_max.y <= area_min.y ||
+        image_max.x <= image_min.x || image_max.y <= image_min.y) {
+      return;
+    }
+
+    const ImGuiIO& io = ImGui::GetIO();
+    const float fb_scale_x =
+        io.DisplayFramebufferScale.x > 0.0f ? io.DisplayFramebufferScale.x : 1.0f;
+    const int first_column = std::max(
+        0, static_cast<int>(std::floor((area_min.x - image_min.x) * fb_scale_x)));
+    const int last_column = std::max(
+        first_column,
+        static_cast<int>(std::ceil((area_max.x - image_min.x) * fb_scale_x)));
+
+    const float clipped_y_min = std::max(area_min.y, image_min.y);
+    const float clipped_y_max = std::min(area_max.y, image_max.y);
+    if (clipped_y_max <= clipped_y_min) {
+      return;
+    }
+
+    const int phase = column_phase & 1;
+    for (int column = first_column; column < last_column; ++column) {
+      if ((column & 1) != phase) {
+        continue;
+      }
+
+      const float column_min_x = image_min.x + static_cast<float>(column) / fb_scale_x;
+      const float column_max_x =
+          image_min.x + static_cast<float>(column + 1) / fb_scale_x;
+      const float clipped_x_min =
+          std::max(area_min.x, std::max(column_min_x, image_min.x));
+      const float clipped_x_max =
+          std::min(area_max.x, std::min(column_max_x, image_max.x));
+      if (clipped_x_max <= clipped_x_min) {
+        continue;
+      }
+
+      draw_list->AddRectFilled(ImVec2(clipped_x_min, clipped_y_min),
+                               ImVec2(clipped_x_max, clipped_y_max), color);
+    }
+  }
+
+  void DrawInterleavedRect(ImDrawList* draw_list,
+                           const ImVec2& rect_min,
+                           const ImVec2& rect_max,
+                           const ImVec2& image_min,
+                           const ImVec2& image_max,
+                           int column_phase,
+                           ImU32 color) const {
+    if (!draw_list || rect_max.x <= rect_min.x || rect_max.y <= rect_min.y) {
+      return;
+    }
+
+    const float thickness = 2.0f;
+    DrawInterleavedFilledRect(
+        draw_list, rect_min, ImVec2(rect_max.x, std::min(rect_max.y, rect_min.y + thickness)),
+        image_min, image_max, column_phase, color);
+    DrawInterleavedFilledRect(
+        draw_list, ImVec2(rect_min.x, std::max(rect_min.y, rect_max.y - thickness)),
+        rect_max, image_min, image_max, column_phase, color);
+    DrawInterleavedFilledRect(
+        draw_list, rect_min, ImVec2(std::min(rect_max.x, rect_min.x + thickness), rect_max.y),
+        image_min, image_max, column_phase, color);
+    DrawInterleavedFilledRect(
+        draw_list, ImVec2(std::max(rect_min.x, rect_max.x - thickness), rect_min.y),
+        rect_max, image_min, image_max, column_phase, color);
+  }
+
+  void DrawInterleavedText(ImDrawList* draw_list,
+                           const ImVec2& text_pos,
+                           ImU32 color,
+                           const char* text,
+                           const ImVec2& clip_min,
+                           const ImVec2& clip_max,
+                           const ImVec2& image_min,
+                           const ImVec2& image_max,
+                           int column_phase) const {
+    if (!draw_list || !text || text[0] == '\0' || clip_max.x <= clip_min.x ||
+        clip_max.y <= clip_min.y) {
+      return;
+    }
+
+    const ImGuiIO& io = ImGui::GetIO();
+    const float fb_scale_x =
+        io.DisplayFramebufferScale.x > 0.0f ? io.DisplayFramebufferScale.x : 1.0f;
+    const int first_column = std::max(
+        0, static_cast<int>(std::floor((clip_min.x - image_min.x) * fb_scale_x)));
+    const int last_column = std::max(
+        first_column,
+        static_cast<int>(std::ceil((clip_max.x - image_min.x) * fb_scale_x)));
+    const int phase = column_phase & 1;
+
+    for (int column = first_column; column < last_column; ++column) {
+      if ((column & 1) != phase) {
+        continue;
+      }
+
+      const float column_min_x = image_min.x + static_cast<float>(column) / fb_scale_x;
+      const float column_max_x =
+          image_min.x + static_cast<float>(column + 1) / fb_scale_x;
+      const float clipped_x_min =
+          std::max(clip_min.x, std::max(column_min_x, image_min.x));
+      const float clipped_x_max =
+          std::min(clip_max.x, std::min(column_max_x, image_max.x));
+      const float clipped_y_min = std::max(clip_min.y, image_min.y);
+      const float clipped_y_max = std::min(clip_max.y, image_max.y);
+      if (clipped_x_max <= clipped_x_min || clipped_y_max <= clipped_y_min) {
+        continue;
+      }
+
+      draw_list->PushClipRect(ImVec2(clipped_x_min, clipped_y_min),
+                              ImVec2(clipped_x_max, clipped_y_max), true);
+      draw_list->AddText(text_pos, color, text);
+      draw_list->PopClipRect();
+    }
+  }
+
+  void DrawDetectionLabel(ImDrawList* draw_list,
+                          const ImVec2& image_min,
+                          const ImVec2& image_max,
+                          const ImVec2& rect_min,
+                          ImU32 text_color,
+                          ImU32 label_bg,
+                          const char* label,
+                          bool interleaved,
+                          int column_phase) const {
+    if (!draw_list || !label || label[0] == '\0') {
+      return;
+    }
+
+    const ImVec2 text_size = ImGui::CalcTextSize(label);
+    const ImVec2 label_min(
+        rect_min.x, std::max(image_min.y, rect_min.y - text_size.y - 4.0f));
+    const ImVec2 label_max(
+        std::min(image_max.x, label_min.x + text_size.x + 6.0f),
+        std::min(image_max.y, label_min.y + text_size.y + 4.0f));
+    if (label_max.x <= label_min.x || label_max.y <= label_min.y) {
+      return;
+    }
+
+    if (interleaved) {
+      DrawInterleavedFilledRect(draw_list, label_min, label_max, image_min,
+                                image_max, column_phase, label_bg);
+      DrawInterleavedText(draw_list,
+                          ImVec2(label_min.x + 3.0f, label_min.y + 2.0f),
+                          text_color, label, label_min, label_max, image_min,
+                          image_max, column_phase);
+    } else {
+      draw_list->AddRectFilled(label_min, label_max, label_bg);
+      draw_list->AddText(ImVec2(label_min.x + 3.0f, label_min.y + 2.0f),
+                         text_color, label);
+    }
+  }
+
+  void DrawVisionDetectionOverlay(const VideoFrameView& frame,
+                                  const ImVec2& image_min,
+                                  const ImVec2& image_max,
+                                  ImDrawList* draw_list,
+                                  bool interleaved_overlay,
+                                  bool duplicated_left) {
+    if (!draw_list) {
+      return;
+    }
+
+    VisionOverlaySnapshot snapshot;
+    {
+      std::lock_guard<std::mutex> lock(vision_detection_mutex_);
+      const auto it = vision_detections_by_source_.find(frame.stream_key);
+      if (it == vision_detections_by_source_.end()) {
+        return;
+      }
+      snapshot.overlay = it->second;
+      snapshot.class_labels_by_id = vision_class_labels_by_id_;
+    }
+
+    const VisionDetectionOverlayView& overlay = snapshot.overlay;
+    const auto age = std::chrono::steady_clock::now() - overlay.updated_at;
+    if (age > std::chrono::seconds(2)) {
+      return;
+    }
+
+    const ImU32 box_color = IM_COL32(0, 255, 102, 255);
+    const ImU32 label_bg = IM_COL32(0, 0, 0, 190);
+    for (const vts_rtc::vision::Detection& detection :
+         overlay.frame_detections.detections) {
+      NormalizedRect source_rect;
+      if (!DetectionToNormalizedRect(overlay.frame_detections, detection, frame,
+                                     &source_rect)) {
+        continue;
+      }
+
+      char label[64] = {0};
+      const auto label_it =
+          snapshot.class_labels_by_id.find(detection.class_id);
+      if (label_it != snapshot.class_labels_by_id.end() &&
+          !label_it->second.empty()) {
+        std::snprintf(label, sizeof(label), "%s %.1f%%",
+                      label_it->second.c_str(),
+                      static_cast<double>(detection.confidence) / 10.0);
+      } else {
+        std::snprintf(label, sizeof(label), "cls %u %.1f%%",
+                      detection.class_id,
+                      static_cast<double>(detection.confidence) / 10.0);
+      }
+
+      if (interleaved_overlay) {
+        for (int eye = 0; eye < 2; ++eye) {
+          const bool left_eye = eye == 0;
+          NormalizedRect eye_rect;
+          if (!MapSideBySideRectToInterleavedEye(source_rect, left_eye,
+                                                 &eye_rect)) {
+            continue;
+          }
+
+          ImVec2 rect_min;
+          ImVec2 rect_max;
+          if (!NormalizedRectInImage(eye_rect, image_min, image_max, &rect_min,
+                                     &rect_max)) {
+            continue;
+          }
+
+          const int column_phase = left_eye ? 0 : 1;
+          DrawInterleavedRect(draw_list, rect_min, rect_max, image_min,
+                              image_max, column_phase, box_color);
+          DrawDetectionLabel(draw_list, image_min, image_max, rect_min,
+                             box_color, label_bg, label, true, column_phase);
+        }
+      } else {
+        if (duplicated_left) {
+          NormalizedRect left_eye_rect;
+          if (!MapSideBySideRectToInterleavedEye(source_rect, true,
+                                                 &left_eye_rect)) {
+            continue;
+          }
+          for (int copy = 0; copy < 2; ++copy) {
+            NormalizedRect display_rect = left_eye_rect;
+            display_rect.left = left_eye_rect.left * 0.5f + copy * 0.5f;
+            display_rect.right = left_eye_rect.right * 0.5f + copy * 0.5f;
+            ImVec2 rect_min;
+            ImVec2 rect_max;
+            if (!NormalizedRectInImage(display_rect, image_min, image_max,
+                                       &rect_min, &rect_max)) {
+              continue;
+            }
+            draw_list->AddRect(rect_min, rect_max, box_color, 0.0f, 0, 2.0f);
+            DrawDetectionLabel(draw_list, image_min, image_max, rect_min,
+                               box_color, label_bg, label, false, 0);
+          }
+          continue;
+        }
+        ImVec2 rect_min;
+        ImVec2 rect_max;
+        if (!NormalizedRectInImage(source_rect, image_min, image_max, &rect_min,
+                                   &rect_max)) {
+          continue;
+        }
+
+        draw_list->AddRect(rect_min, rect_max, box_color, 0.0f, 0, 2.0f);
+        DrawDetectionLabel(draw_list, image_min, image_max, rect_min, box_color,
+                           label_bg, label, false, 0);
+      }
+    }
+  }
+
+  void DrawFullscreenVideoOverlay() {
+    if (fullscreen_video_stream_key_.empty()) {
+      return;
+    }
+
+    std::shared_ptr<VideoFrameView> frame;
+    {
+      std::lock_guard<std::mutex> lock(video_mutex_);
+      const auto it = remote_video_frames_by_source_.find(fullscreen_video_stream_key_);
+      if (it != remote_video_frames_by_source_.end()) {
+        frame = it->second;
+      }
+    }
+
+    if (!frame) {
+      CloseFullscreenVideo();
+      return;
+    }
+
+    if (ImGui::IsKeyPressed(ImGuiKey_Escape)) {
+      CloseFullscreenVideo();
+      return;
+    }
+
+    ImGuiViewport* viewport = ImGui::GetMainViewport();
+    if (!viewport) {
+      return;
+    }
+
+    const ImGuiWindowFlags window_flags =
+        ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove |
+        ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoScrollbar |
+        ImGuiWindowFlags_NoScrollWithMouse;
+    ImGui::SetNextWindowPos(viewport->Pos, ImGuiCond_Always);
+    ImGui::SetNextWindowSize(viewport->Size, ImGuiCond_Always);
+    ImGui::SetNextWindowBgAlpha(1.0f);
+    if (focus_fullscreen_video_) {
+      ImGui::SetNextWindowFocus();
+      focus_fullscreen_video_ = false;
+    }
+
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0.0f, 0.0f));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 0.0f);
+    if (ImGui::Begin("##VideoFullscreenOverlay", nullptr, window_flags)) {
+      DrawVideoFrameBox(*frame, ImGui::GetContentRegionAvail(), true);
+
+      ImDrawList* draw_list = ImGui::GetWindowDrawList();
+      const char* exit_text = "Esc: exit full screen";
+      const ImVec2 exit_size = ImGui::CalcTextSize(exit_text);
+      const float label_padding = 8.0f;
+      const ImVec2 overlay_origin = viewport->Pos;
+      const ImVec2 top_right(
+          overlay_origin.x + viewport->Size.x - kFullscreenOverlayPadding -
+              exit_size.x,
+          overlay_origin.y + kFullscreenOverlayPadding);
+      const ImVec2 exit_min(top_right.x - label_padding, top_right.y - label_padding);
+      const ImVec2 exit_max(top_right.x + exit_size.x + label_padding,
+                            top_right.y + exit_size.y + label_padding);
+      draw_list->AddRectFilled(exit_min, exit_max, IM_COL32(0, 0, 0, 170), 6.0f);
+      draw_list->AddText(top_right, IM_COL32(235, 235, 235, 255), exit_text);
+    }
+    ImGui::End();
+    ImGui::PopStyleVar(2);
+  }
+
+  void OpenFullscreenVideo(const std::string& stream_key) {
+    EnsureWindowFullscreen(true);
+    fullscreen_video_stream_key_ = stream_key;
+    focus_fullscreen_video_ = true;
+  }
+
+  void CloseFullscreenVideo() {
+    fullscreen_video_stream_key_.clear();
+    focus_fullscreen_video_ = false;
+    EnsureWindowFullscreen(false);
+  }
+
+  void ToggleWindowFullscreen() {
+    if (!ui_window_) {
+      return;
+    }
+    const bool fullscreen = !ui_window_->IsFullscreen();
+    if (!ui_window_->SetFullscreen(fullscreen)) {
+      AppendLog(std::string("SDL_SetWindowFullscreen failed: ") +
+                SDL_GetError());
+      return;
+    }
+    AppendLog(fullscreen ? "Application entered full screen"
+                         : "Application returned to windowed mode");
+  }
+
+  void EnsureWindowFullscreen(bool enable) {
+    if (!ui_window_) {
+      return;
+    }
+
+    if (enable) {
+      if (!fullscreen_video_window_forced_) {
+        fullscreen_video_window_was_fullscreen_ = ui_window_->IsFullscreen();
+      }
+
+      if (fullscreen_video_window_forced_ || fullscreen_video_window_was_fullscreen_) {
+        fullscreen_video_window_forced_ = true;
+        return;
+      }
+
+      if (!ui_window_->SetFullscreen(true)) {
+        AppendLog(std::string("SDL_SetWindowFullscreen(true) failed: ") +
+                  SDL_GetError());
+        fullscreen_video_window_forced_ = false;
+        return;
+      }
+      fullscreen_video_window_forced_ = true;
+      return;
+    }
+
+    if (!fullscreen_video_window_forced_) {
+      fullscreen_video_window_was_fullscreen_ = false;
+      return;
+    }
+
+    const bool should_restore_windowed = !fullscreen_video_window_was_fullscreen_;
+    fullscreen_video_window_forced_ = false;
+    fullscreen_video_window_was_fullscreen_ = false;
+    if (!should_restore_windowed) {
+      return;
+    }
+
+    if (!ui_window_->SetFullscreen(false)) {
+      AppendLog(std::string("SDL_SetWindowFullscreen(false) failed: ") +
+                SDL_GetError());
+    }
+  }
+
+  void UpdateTextureFromFrame(const VideoFrameView& frame,
+                              int render_width_pixels,
+                              int render_height_pixels) {
+    if (frame.buffer.empty() || frame.width == 0 || frame.height == 0 ||
+        frame.dimension < 4) {
+      return;
+    }
+
+    const size_t expected_size = frame.width * frame.height * frame.dimension;
+    if (frame.buffer.size() < expected_size) {
+      return;
+    }
+
+    VideoTextureView& texture_view = video_textures_[frame.stream_key];
+    if (texture_view.texture == 0) {
+      glGenTextures(1, &texture_view.texture);
+      texture_view.width = 0;
+      texture_view.height = 0;
+      texture_view.uploaded_frame_seq = 0;
+      texture_view.uploaded_with_lr_interleave = false;
+      texture_view.uploaded_as_2d = false;
+    }
+
+    const unsigned char* upload_data = frame.buffer.data();
+    bool uploaded_with_lr_interleave = false;
+    bool uploaded_as_2d = false;
+    int upload_width = static_cast<int>(frame.width);
+    int upload_height = static_cast<int>(frame.height);
+    if (render_2d_view_ &&
+        DuplicateLeftEyeAcrossFrame(frame, &texture_view.remapped_buffer)) {
+      upload_data = texture_view.remapped_buffer.data();
+      uploaded_as_2d = true;
+    } else if (render_lr_pixel_interleave_ &&
+        render_width_pixels > 0 && render_height_pixels > 0 &&
+        RasterizeFrameToRenderedHorizontalInterleave(
+            frame, static_cast<size_t>(render_width_pixels),
+            static_cast<size_t>(render_height_pixels),
+            &texture_view.remapped_buffer)) {
+      upload_data = texture_view.remapped_buffer.data();
+      uploaded_with_lr_interleave = true;
+      upload_width = render_width_pixels;
+      upload_height = render_height_pixels;
+    }
+
+    if (texture_view.uploaded_frame_seq == frame.frame_seq &&
+        texture_view.uploaded_with_lr_interleave == uploaded_with_lr_interleave &&
+        texture_view.uploaded_as_2d == uploaded_as_2d &&
+        texture_view.width == upload_width && texture_view.height == upload_height) {
+      return;
+    }
+
+    glBindTexture(GL_TEXTURE_2D, texture_view.texture);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER,
+                    uploaded_with_lr_interleave ? GL_NEAREST : GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER,
+                    uploaded_with_lr_interleave ? GL_NEAREST : GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+
+    if (texture_view.width != upload_width || texture_view.height != upload_height) {
+      glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, upload_width, upload_height, 0, GL_BGRA,
+                   GL_UNSIGNED_BYTE, upload_data);
+      texture_view.width = upload_width;
+      texture_view.height = upload_height;
+    } else {
+      glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, upload_width, upload_height, GL_BGRA,
+                      GL_UNSIGNED_BYTE, upload_data);
+    }
+
+    glBindTexture(GL_TEXTURE_2D, 0);
+    texture_view.uploaded_frame_seq = frame.frame_seq;
+    texture_view.uploaded_with_lr_interleave = uploaded_with_lr_interleave;
+    texture_view.uploaded_as_2d = uploaded_as_2d;
+  }
+
+  void ReleaseVideoTextures() {
+    for (auto& item : video_textures_) {
+      if (item.second.texture != 0) {
+        glDeleteTextures(1, &item.second.texture);
+        item.second.texture = 0;
+      }
+    }
+    video_textures_.clear();
+  }
+
+  void DrawNetStatsHint() {
+    std::vector<NetStatsView> stats_snapshot;
+    {
+      std::lock_guard<std::mutex> lock(stats_mutex_);
+      for (const auto& it : net_stats_) {
+        stats_snapshot.push_back(it.second);
+      }
+    }
+
+    const ImGuiWindowFlags hint_flags =
+        ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove |
+        ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoInputs;
+    ImGui::SetNextWindowBgAlpha(0.96f);
+    ImGui::SetNextWindowPos(
+        ImVec2(panel_left_ + panel_width_ - 412.0f, control_panel_top_ + 58.0f),
+        ImGuiCond_Always);
+    ImGui::SetNextWindowSize(ImVec2(392.0f, 118.0f), ImGuiCond_Always);
+    if (focus_netstats_hint_) {
+      ImGui::SetNextWindowFocus();
+      focus_netstats_hint_ = false;
+    }
+    ImGui::Begin("##NetStatsHint", nullptr, hint_flags);
+
+    ImGui::TextDisabled("NET STATS");
+    if (stats_snapshot.empty()) {
+      ImGui::TextUnformatted("No stats yet");
+      ImGui::End();
+      return;
+    }
+
+    if (ImGui::BeginTable("NetStatsHintTable", 5,
+                          ImGuiTableFlags_SizingStretchProp |
+                              ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerV,
+                          ImVec2(-FLT_MIN, 0.0f))) {
+      ImGui::TableSetupColumn("Source");
+      ImGui::TableSetupColumn("Type");
+      ImGui::TableSetupColumn("Bitrate");
+      ImGui::TableSetupColumn("FPS");
+      ImGui::TableSetupColumn("Delay");
+      ImGui::TableHeadersRow();
+
+      for (const NetStatsView& s : stats_snapshot) {
+        ImGui::TableNextRow();
+        ImGui::TableSetColumnIndex(0);
+        ImGui::TextUnformatted(s.source_id.c_str());
+        ImGui::TableSetColumnIndex(1);
+        ImGui::TextUnformatted(s.input ? "in" : "out");
+        ImGui::TableSetColumnIndex(2);
+        ImGui::Text("%lu", s.bitrate_bps);
+        ImGui::TableSetColumnIndex(3);
+        ImGui::Text("%u", s.fps);
+        ImGui::TableSetColumnIndex(4);
+        ImGui::Text("%u ms", s.delay_ms);
+      }
+      ImGui::EndTable();
+    }
+
+    ImGui::End();
+  }
+
+  void DrawEventLogHint() {
+    const ImGuiWindowFlags hint_flags =
+        ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove |
+        ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoInputs;
+    ImGui::SetNextWindowBgAlpha(0.96f);
+    ImGui::SetNextWindowPos(
+        ImVec2(panel_left_ + panel_width_ - 452.0f,
+               control_panel_top_ + 184.0f),
+        ImGuiCond_Always);
+    ImGui::SetNextWindowSize(ImVec2(432.0f, 176.0f), ImGuiCond_Always);
+    if (focus_eventlog_hint_) {
+      ImGui::SetNextWindowFocus();
+      focus_eventlog_hint_ = false;
+    }
+
+    ImGui::Begin("##EventLogHint", nullptr, hint_flags);
+    ImGui::TextDisabled("EVENT LOG");
+    ImGui::Separator();
+    {
+      std::lock_guard<std::mutex> lock(log_mutex_);
+      if (logs_.empty()) {
+        ImGui::TextUnformatted("No logs yet");
+      } else {
+        const size_t max_lines = 7;
+        const size_t begin =
+            logs_.size() > max_lines ? logs_.size() - max_lines : 0;
+        for (size_t i = begin; i < logs_.size(); ++i) {
+          ImGui::TextWrapped("%s", logs_[i].c_str());
+        }
+      }
+    }
+    ImGui::End();
+  }
+
+  void AppendLog(const std::string& message) {
+    std::lock_guard<std::mutex> lock(log_mutex_);
+    if (options_.no_render) {
+      std::cout << message << std::endl;
+      return;
+    }
+    logs_.push_back(message);
+    if (logs_.size() > 2000) {
+      logs_.erase(logs_.begin(), logs_.begin() + 500);
+    }
+  }
+
+  void AppendLogWithCode(const char* action, RtcErrorCode code) {
+    std::ostringstream oss;
+    oss << action << ": " << RtcErrorMessage(code) << " (" << static_cast<int>(code)
+        << ")";
+    AppendLog(oss.str());
+  }
+
+  void ApplyPendingUiActions() {
+    if (pending_reset_session_state_.exchange(false)) {
+      ResetSessionStateOnUi();
+    }
+    if (pending_reset_vehicle_control_.exchange(false)) {
+      ResetVehicleControlOnUi(false);
+    }
+    const uint32_t target =
+        vehicle_control_targets_.SelectFirstReadyTarget();
+    if (target != 0) {
+      AppendLog(std::string("Vehicle control target auto-selected: ") +
+                std::to_string(target));
+    }
+  }
+
+  void RequestSessionStateReset() { pending_reset_session_state_.store(true); }
+
+  void RequestVehicleControlReset() {
+    pending_reset_vehicle_control_.store(true);
+  }
+
+  void ResetSessionStateOnUi() {
+    StopMediaFeed();
+    remote_audio_player_.Clear();
+    CloseFullscreenVideo();
+    video_source_added_ = false;
+    audio_source_added_ = false;
+
+    {
+      std::lock_guard<std::mutex> lock(stats_mutex_);
+      net_stats_.clear();
+    }
+    {
+      std::lock_guard<std::mutex> lock(video_mutex_);
+      remote_video_frames_by_source_.clear();
+    }
+    {
+      std::lock_guard<std::mutex> lock(vision_detection_mutex_);
+      vision_detections_by_source_.clear();
+    }
+    {
+      std::lock_guard<std::mutex> lock(edge_feedback_mutex_);
+      edge_feedback_by_session_.clear();
+    }
+
+    remote_video_frames_.store(0);
+    remote_audio_frames_.store(0);
+    remote_video_frame_seq_.store(0);
+    ReleaseVideoTextures();
+  }
+
+  void ResetVehicleControlOnUi(bool clear_targets) {
+    if (clear_targets) {
+      vehicle_control_targets_.Clear();
+    }
+    vehicle_control_enabled_ = false;
+    ClearVehicleInput();
+    gamepad_dog_actions_.Reset();
+    vehicle_event_acks_.Clear();
+    has_last_vehicle_command_ = false;
+  }
+
+  void QueryRooms() {
+    RtcRooms rooms = nullptr;
+    size_t count = 0;
+    const RtcErrorCode code = RtcQueryRooms(&rooms, &count);
+    AppendLogWithCode("RtcQueryRooms", code);
+    if (code != RtcErrorCode::OK) {
+      return;
+    }
+
+    rooms_.clear();
+    for (size_t i = 0; i < count; ++i) {
+      rooms_.push_back(rooms[i].roomid ? rooms[i].roomid : "");
+    }
+    RtcDestoryRooms(rooms, count);
+
+    if (!rooms_.empty()) {
+      selected_room_ = 0;
+    } else {
+      selected_room_ = -1;
+    }
+  }
+
+  void JoinSelectedRoom() {
+    if (selected_room_ < 0 || selected_room_ >= static_cast<int>(rooms_.size())) {
+      AppendLog("Join skipped: no room selected");
+      return;
+    }
+
+    EnsureMediaSources();
+    const RtcErrorCode code =
+        RtcJoinRoom(const_cast<char*>(rooms_[selected_room_].c_str()));
+    AppendLogWithCode("RtcJoinRoom", code);
+  }
+
+  void EnsureMediaSources() {
+    if (!video_source_added_) {
+      AddVideoSource();
+    }
+    if (!audio_source_added_) {
+      AddAudioSource();
+    }
+  }
+
+  void AddAudioSource() {
+    const RtcErrorCode code =
+        RtcAddExternalAudioSource(kExternalAudioSource, RtcPriorityType::High);
+    AppendLogWithCode("RtcAddExternalAudioSource", code);
+    if (code != RtcErrorCode::OK) {
+      return;
+    }
+
+    audio_source_added_ = true;
+    if (pcm_frames_.empty()) {
+      LoadPcmData();
+    }
+    StartAudioFeed();
+  }
+
+  void AddVideoSource() {
+    if (selected_video_source_ == 0) {
+      const RtcErrorCode code =
+          RtcAddExternalVideoSource(kExternalVideoSource, RtcPriorityType::High);
+      AppendLogWithCode("RtcAddExternalVideoSource", code);
+      if (code == RtcErrorCode::OK) {
+        video_source_added_ = true;
+        if (yuv_frames_.empty()) {
+          LoadYuvFrames();
+        }
+        StartVideoFeed();
+      }
+      return;
+    }
+
+    const size_t device_index = static_cast<size_t>(selected_video_source_ - 1);
+    RtcVideoDeviceCapability capability;
+    capability.width = 1280;
+    capability.height = 720;
+    capability.max_fps = 30;
+
+    const RtcErrorCode code =
+        RtcAddDeviceVideoSource(device_index, &capability, RtcPriorityType::High);
+    AppendLogWithCode("RtcAddDeviceVideoSource", code);
+    if (code == RtcErrorCode::OK) {
+      video_source_added_ = true;
+    }
+  }
+
+  void LoadPcmData() {
+    std::ifstream file(pcm_path_, std::ios::binary);
+    if (!file.good()) {
+      AppendLog(std::string("Cannot open PCM file: ") + pcm_path_);
+      return;
+    }
+
+    const size_t frame_bytes = 160;
+    const size_t max_frames = 1000;
+    while (pcm_frames_.size() < max_frames) {
+      RtcPCMData frame;
+      frame.bits_per_sample = 16;
+      frame.sample_rate = 8000;
+      frame.number_of_channels = 1;
+      frame.number_of_frames = 80;
+      frame.sz_buffer = frame_bytes;
+      frame.buffer = new char[frame_bytes];
+      file.read(static_cast<char*>(frame.buffer), static_cast<std::streamsize>(frame_bytes));
+      if (file.gcount() != static_cast<std::streamsize>(frame_bytes)) {
+        delete[] static_cast<char*>(frame.buffer);
+        break;
+      }
+      pcm_frames_.push_back(frame);
+    }
+
+    std::ostringstream oss;
+    oss << "Loaded PCM frames: " << pcm_frames_.size();
+    AppendLog(oss.str());
+  }
+
+  void LoadYuvFrames() {
+    std::ifstream file(yuv_path_, std::ios::binary);
+    if (!file.good()) {
+      AppendLog(std::string("Cannot open YUV file: ") + yuv_path_);
+      return;
+    }
+
+    const size_t width = 1280;
+    const size_t height = 720;
+    const size_t frame_bytes = width * height * 3 / 2;
+    const size_t max_frames = 300;
+
+    while (yuv_frames_.size() < max_frames) {
+      RtcYUV420pFrame frame;
+      frame.width = width;
+      frame.height = height;
+      frame.stride_Y = width;
+      frame.stride_U = width / 2;
+      frame.stride_V = width / 2;
+      frame.sz_buffer = frame_bytes;
+      frame.buffer = new unsigned char[frame_bytes];
+      file.read(reinterpret_cast<char*>(frame.buffer),
+                static_cast<std::streamsize>(frame_bytes));
+      if (file.gcount() != static_cast<std::streamsize>(frame_bytes)) {
+        delete[] frame.buffer;
+        break;
+      }
+      yuv_frames_.push_back(frame);
+    }
+
+    std::ostringstream oss;
+    oss << "Loaded YUV frames: " << yuv_frames_.size();
+    AppendLog(oss.str());
+  }
+
+  void StartAudioFeed() {
+    if (audio_thread_.joinable() || pcm_frames_.empty()) {
+      return;
+    }
+
+    stop_media_feed_.store(false);
+    audio_thread_ = std::thread([this]() {
+      size_t idx = 0;
+      while (!stop_media_feed_.load()) {
+        if (idx >= pcm_frames_.size()) {
+          idx = 0;
+        }
+        RtcSendAudioFrame(kExternalAudioSource, &pcm_frames_[idx]);
+        ++idx;
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+      }
+    });
+  }
+
+  void StartVideoFeed() {
+    if (video_thread_.joinable() || yuv_frames_.empty()) {
+      return;
+    }
+
+    stop_media_feed_.store(false);
+    video_thread_ = std::thread([this]() {
+      size_t idx = 0;
+      while (!stop_media_feed_.load()) {
+        if (idx >= yuv_frames_.size()) {
+          idx = 0;
+        }
+        RtcSendFrame(kExternalVideoSource, &yuv_frames_[idx]);
+        ++idx;
+        std::this_thread::sleep_for(std::chrono::milliseconds(33));
+      }
+    });
+  }
+
+  void StopMediaFeed() {
+    stop_media_feed_.store(true);
+    if (audio_thread_.joinable()) {
+      audio_thread_.join();
+    }
+    if (video_thread_.joinable()) {
+      video_thread_.join();
+    }
+  }
+
+  void FreeMediaBuffers() {
+    for (RtcPCMData& frame : pcm_frames_) {
+      delete[] static_cast<char*>(frame.buffer);
+      frame.buffer = nullptr;
+    }
+    pcm_frames_.clear();
+
+    for (RtcYUV420pFrame& frame : yuv_frames_) {
+      delete[] frame.buffer;
+      frame.buffer = nullptr;
+    }
+    yuv_frames_.clear();
+  }
+
+  static void OnRoom(RtcRoomOperation op, RtcRoomId roomid) {
+    if (!instance_) {
+      return;
+    }
+    std::ostringstream oss;
+    oss << "Room event: op=" << static_cast<int>(op)
+        << " room=" << (roomid ? roomid : "");
+    instance_->AppendLog(oss.str());
+  }
+
+  static void OnP2PState(RtcSessionId sessionid, RtcP2PState state) {
+    if (!instance_) {
+      return;
+    }
+    std::ostringstream oss;
+    oss << "P2P: session=" << sessionid << " state=" << P2PStateText(state);
+    instance_->AppendLog(oss.str());
+
+    if (state == RtcP2PState::P2PConnected) {
+      instance_->vehicle_control_targets_.SetP2PConnected(sessionid, true);
+      instance_->AppendLog("Vehicle peer connected");
+    }
+    if (state == RtcP2PState::P2PDisconnected || state == RtcP2PState::P2PClosed ||
+        state == RtcP2PState::P2PFailed) {
+      if (instance_->vehicle_control_targets_.SetP2PConnected(sessionid,
+                                                               false)) {
+        instance_->RequestVehicleControlReset();
+      }
+      instance_->RequestSessionStateReset();
+    }
+  }
+
+  static void OnDataChannelState(RtcSessionId sessionid, RtcDataChannelLabel label,
+                                 RtcDataChannelState state) {
+    if (!instance_) {
+      return;
+    }
+    std::ostringstream oss;
+    oss << "DataChannel: session=" << sessionid << " label="
+        << (label ? label : "") << " state=" << static_cast<int>(state);
+    instance_->AppendLog(oss.str());
+
+    if (label &&
+        std::strcmp(label, vts_rtc::vehicle::kVehicleControlChannelLabel) == 0) {
+      const bool open = state == RtcDataChannelState::DataChannelOpen;
+      instance_->vehicle_control_targets_.SetControlChannelOpen(sessionid,
+                                                                 open);
+      if (open) {
+        instance_->SendYoloControl(
+            vts_rtc::vision::YoloControlType::QueryStatus, false);
+      }
+    }
+    if (label &&
+        std::strcmp(label, vts_rtc::vision::kYoloControlChannelLabel) == 0 &&
+        state == RtcDataChannelState::DataChannelOpen) {
+      instance_->AppendLog("YOLO control channel ready");
+      instance_->SendYoloControl(
+          vts_rtc::vision::YoloControlType::QueryStatus, false);
+    } else if (label &&
+               std::strcmp(label,
+                           vts_rtc::vision::kYoloControlChannelLabel) == 0 &&
+               state == RtcDataChannelState::DataChannelClosed) {
+      instance_->yolo_status_known_ = false;
+      instance_->yolo_toggle_pending_ = false;
+    }
+  }
+
+  static void OnServerConnectionState(RtcServerConnectionState state) {
+    if (!instance_) {
+      return;
+    }
+    instance_->server_state_.store(state);
+    if (state != ServerLogined) {
+      instance_->auto_room_opened_.store(false);
+    }
+    std::ostringstream oss;
+    oss << "Server state: " << ServerStateText(state);
+    instance_->AppendLog(oss.str());
+  }
+
+  static void OnRecvMessage(RtcSessionId remote_sessionid, RtcDataChannelLabel label,
+                            const char* msg, size_t msg_size) {
+    if (!instance_) {
+      return;
+    }
+    if (label &&
+        std::strcmp(label, vts_rtc::vision::kVisionDetectionChannelLabel) == 0) {
+      instance_->HandleVisionDetectionMessage(remote_sessionid, msg, msg_size);
+      return;
+    }
+    if (label &&
+        std::strcmp(label, vts_rtc::vision::kYoloControlChannelLabel) == 0) {
+      instance_->HandleYoloControlMessage(remote_sessionid, msg, msg_size);
+      return;
+    }
+    if (label &&
+        std::strcmp(label, vts_rtc::vehicle::kVehicleEventChannelLabel) == 0) {
+      instance_->HandleVehicleEventMessage(remote_sessionid, msg, msg_size);
+      return;
+    }
+    if (label &&
+        std::strcmp(label, vts_rtc::vehicle::kVehicleStateChannelLabel) == 0) {
+      instance_->HandleVehicleStateMessage(remote_sessionid, msg, msg_size);
+      return;
+    }
+
+    std::ostringstream oss;
+    oss << "Recv msg from " << remote_sessionid << " [" << (label ? label : "")
+        << "] bytes=" << msg_size;
+    if (msg && msg_size > 0) {
+      const size_t preview = std::min<size_t>(msg_size, 128);
+      oss << " preview='" << std::string(msg, msg + preview) << "'";
+    }
+    instance_->AppendLog(oss.str());
+  }
+
+  void HandleVehicleEventMessage(RtcSessionId remote_sessionid,
+                                 const char* msg,
+                                 size_t msg_size) {
+    if (!msg || msg_size == 0) {
+      AppendLog("Vehicle event decode failed: empty payload");
+      return;
+    }
+    const vts_rtc::vehicle::DecodeResult decoded =
+        vts_rtc::vehicle::DecodeEnvelope(
+            reinterpret_cast<const uint8_t*>(msg), msg_size);
+    if (!decoded ||
+        decoded.envelope.type != vts_rtc::vehicle::MessageType::EventAck) {
+      std::ostringstream oss;
+      oss << "Vehicle event decode failed from " << remote_sessionid;
+      if (!decoded) {
+        oss << ": " << decoded.error_message;
+      } else {
+        oss << ": unexpected message type";
+      }
+      AppendLog(oss.str());
+      return;
+    }
+
+    const vts_rtc::vehicle::EventAck& ack = decoded.envelope.event_ack;
+    rtc_console::DogActionAckContext context;
+    if (vehicle_event_acks_.ResolveDogAction(ack.request_id, &context)) {
+      if (context.log_result || !ack.accepted) {
+        std::ostringstream oss;
+        oss << "Dog action result: action=" << DogActionText(context.action)
+            << " request_id=" << ack.request_id
+            << " accepted=" << (ack.accepted ? "true" : "false")
+            << " error=" << VehicleErrorCodeText(ack.error_code);
+        AppendLog(oss.str());
+      }
+      return;
+    }
+
+    std::ostringstream oss;
+    oss << "Vehicle event ack from " << remote_sessionid
+        << " request_id=" << ack.request_id
+        << " accepted=" << (ack.accepted ? "true" : "false")
+        << " error=" << VehicleErrorCodeText(ack.error_code);
+    AppendLog(oss.str());
+  }
+
+  void HandleYoloControlMessage(RtcSessionId remote_sessionid,
+                                const char* msg,
+                                size_t msg_size) {
+    const auto decoded = vts_rtc::vision::DecodeYoloControl(
+        reinterpret_cast<const uint8_t*>(msg), msg_size);
+    if (!decoded) {
+      AppendLog(std::string("YOLO control decode failed from ") +
+                std::to_string(remote_sessionid) + ": " +
+                decoded.error_message);
+      yolo_toggle_pending_ = false;
+      return;
+    }
+    if (decoded.envelope.type != vts_rtc::vision::YoloControlType::Status &&
+        decoded.envelope.type !=
+            vts_rtc::vision::YoloControlType::Rejected) {
+      return;
+    }
+    yolo_enabled_ = decoded.envelope.enabled;
+    yolo_status_known_ = true;
+    yolo_toggle_pending_ = false;
+    if (!decoded.envelope.enabled) {
+      ClearVisionDetectionOverlays();
+    }
+    AppendLog(std::string("YOLO status: ") +
+              (yolo_enabled_ ? "on" : "off") +
+              (decoded.envelope.type ==
+                       vts_rtc::vision::YoloControlType::Rejected
+                   ? " (rejected)"
+                   : ""));
+    if (decoded.envelope.type == vts_rtc::vision::YoloControlType::Status &&
+        yolo_toggle_queued_.exchange(false)) {
+      const bool requested_state = !yolo_enabled_.load();
+      if (SendYoloControl(vts_rtc::vision::YoloControlType::SetEnabled,
+                          requested_state)) {
+        yolo_toggle_pending_ = true;
+        AppendLog(std::string("YOLO queued toggle sent: ") +
+                  (requested_state ? "on" : "off"));
+      }
+    } else if (decoded.envelope.type ==
+                   vts_rtc::vision::YoloControlType::Rejected) {
+      yolo_toggle_queued_ = false;
+    }
+  }
+
+  void ClearVisionDetectionOverlays() {
+    std::lock_guard<std::mutex> lock(vision_detection_mutex_);
+    vision_detections_by_source_.clear();
+  }
+
+  void HandleVehicleStateMessage(RtcSessionId remote_sessionid,
+                                 const char* msg,
+                                 size_t msg_size) {
+    if (!msg || msg_size == 0) {
+      std::ostringstream oss;
+      oss << "Vehicle state decode failed from " << remote_sessionid
+          << ": empty payload";
+      AppendLog(oss.str());
+      return;
+    }
+
+    const vts_rtc::vehicle::DecodeResult decoded =
+        vts_rtc::vehicle::DecodeEnvelope(
+            reinterpret_cast<const uint8_t*>(msg), msg_size);
+    if (!decoded) {
+      std::ostringstream oss;
+      oss << "Vehicle state decode failed from " << remote_sessionid
+          << " bytes=" << msg_size << ": " << decoded.error_message;
+      AppendLog(oss.str());
+      return;
+    }
+    if (decoded.envelope.type !=
+        vts_rtc::vehicle::MessageType::VehicleState) {
+      std::ostringstream oss;
+      oss << "Vehicle state decode failed from " << remote_sessionid
+          << " bytes=" << msg_size << ": unexpected message type="
+          << static_cast<uint32_t>(decoded.envelope.type);
+      AppendLog(oss.str());
+      return;
+    }
+
+    const vts_rtc::vehicle::VehicleState& state =
+        decoded.envelope.vehicle_state;
+    const auto now = std::chrono::steady_clock::now();
+    {
+      std::lock_guard<std::mutex> lock(edge_feedback_mutex_);
+      EdgeFeedbackView& feedback =
+          edge_feedback_by_session_[remote_sessionid];
+      feedback.envelope_seq = decoded.envelope.seq;
+      feedback.state = state;
+      feedback.updated_at = now;
+    }
+    if (!vehicle_state_log_limiter_.ShouldLog(
+            static_cast<uint64_t>(remote_sessionid),
+            static_cast<uint32_t>(state.active_gear), state.watchdog_stopped,
+            now)) {
+      return;
+    }
+
+    std::ostringstream oss;
+    oss << "Vehicle state from " << remote_sessionid << " ["
+        << vts_rtc::vehicle::kVehicleStateChannelLabel << "] bytes="
+        << msg_size << " seq=" << decoded.envelope.seq
+        << " active_gear=" << VehicleGearText(state.active_gear)
+        << " last_received_drive_seq=" << state.last_received_drive_seq
+        << " watchdog_stopped="
+        << (state.watchdog_stopped ? "true" : "false");
+    AppendLog(oss.str());
+  }
+
+  void HandleVisionDetectionMessage(RtcSessionId remote_sessionid,
+                                    const char* msg,
+                                    size_t msg_size) {
+    if (!msg || msg_size == 0 ||
+        (yolo_status_known_ && !yolo_enabled_)) {
+      return;
+    }
+
+    const vts_rtc::vision::DecodeResult decoded =
+        vts_rtc::vision::DecodeEnvelope(
+            reinterpret_cast<const uint8_t*>(msg), msg_size);
+    if (!decoded) {
+      AppendLog(std::string("Vision detection decode failed: ") +
+                decoded.error_message);
+      return;
+    }
+
+    if (decoded.envelope.type == vts_rtc::vision::MessageType::ClassMap) {
+      const vts_rtc::vision::ClassMap& class_map =
+          decoded.envelope.class_map;
+      std::map<uint32_t, std::string> labels_by_id;
+      for (const vts_rtc::vision::ClassInfo& class_info :
+           class_map.classes) {
+        if (!class_info.label.empty()) {
+          labels_by_id[class_info.class_id] = class_info.label;
+        }
+      }
+      {
+        std::lock_guard<std::mutex> lock(vision_detection_mutex_);
+        vision_class_labels_by_id_ = labels_by_id;
+      }
+      std::ostringstream oss;
+      oss << "Vision class map received: model=" << class_map.model_name
+          << " version=" << class_map.model_version
+          << " classes=" << labels_by_id.size();
+      AppendLog(oss.str());
+      return;
+    }
+
+    if (decoded.envelope.type != vts_rtc::vision::MessageType::FrameDetections) {
+      return;
+    }
+
+    const vts_rtc::vision::FrameDetections& frame_detections =
+        decoded.envelope.frame_detections;
+    if (frame_detections.source_id.empty()) {
+      return;
+    }
+
+    VisionDetectionOverlayView overlay;
+    overlay.frame_detections = frame_detections;
+    overlay.updated_at = std::chrono::steady_clock::now();
+
+    const std::string stream_key =
+        MakeVideoStreamKey(remote_sessionid, frame_detections.source_id);
+    {
+      std::lock_guard<std::mutex> lock(vision_detection_mutex_);
+      vision_detections_by_source_[stream_key] = overlay;
+    }
+  }
+
+  static void OnRecvAudioFrame(RtcSessionId,
+                               RtcAudioSourceId,
+                               RtcMediaSourceType,
+                               size_t bits_per_sample,
+                               size_t sample_rate,
+                               size_t number_of_channels,
+                               size_t,
+                               const void* audio_data,
+                               size_t sz_audio_data) {
+    if (!instance_) {
+      return;
+    }
+    instance_->remote_audio_frames_.fetch_add(1);
+    if (!instance_->options_.no_render) {
+      instance_->remote_audio_player_.PushFrame(bits_per_sample, sample_rate,
+                                                number_of_channels, audio_data,
+                                                sz_audio_data);
+    }
+  }
+
+  static void OnRecvFrame(RtcSessionId remote_sessionid,
+                          RtcVideoSourceId sourceid,
+                          RtcMediaSourceType source_type,
+                          size_t width,
+                          size_t height,
+                          size_t dimension,
+                          const unsigned char* buffer,
+                          size_t sz_buffer) {
+    if (!instance_) {
+      return;
+    }
+
+    instance_->remote_video_frames_.fetch_add(1);
+    if (!sourceid || !buffer || width == 0 || height == 0 || sz_buffer == 0) {
+      return;
+    }
+    if (instance_->options_.no_render) {
+      return;
+    }
+
+    auto view = std::make_shared<VideoFrameView>();
+    view->stream_key = MakeVideoStreamKey(remote_sessionid, sourceid);
+    view->source_id = sourceid;
+    view->remote_sessionid = remote_sessionid;
+    view->source_type = source_type;
+    view->width = width;
+    view->height = height;
+    view->dimension = dimension;
+    view->frame_seq = instance_->remote_video_frame_seq_.fetch_add(1) + 1;
+    view->buffer.assign(buffer, buffer + sz_buffer);
+
+    {
+      std::lock_guard<std::mutex> lock(instance_->video_mutex_);
+      instance_->remote_video_frames_by_source_[view->stream_key] = view;
+    }
+  }
+
+  static void OnChannelNetworkStats(RtcSessionId, RtcNetStats stats) {
+    if (!instance_) {
+      return;
+    }
+
+    NetStatsView view;
+    view.input = stats.input;
+    if (stats.video_stats.sourceid) {
+      view.source_id = stats.video_stats.sourceid;
+    }
+    view.bitrate_bps = stats.video_stats.bitrate_bps;
+    view.width = stats.video_stats.width;
+    view.height = stats.video_stats.height;
+    view.fps = stats.video_stats.fps;
+    view.loss_rate = stats.video_stats.loss_rate;
+    view.delay_ms = stats.video_stats.delay_ms;
+    view.key_frame_count = stats.video_stats.key_frame_count;
+    view.fir_count = stats.video_stats.fir_count;
+    view.pli_count = stats.video_stats.pli_count;
+    view.nack_count = stats.video_stats.nack_count;
+    if (stats.video_stats.codec_name) {
+      view.codec_name = stats.video_stats.codec_name;
+    }
+
+    if (view.source_id.empty() && stats.audio_stats.sourceid) {
+      view.source_id = stats.audio_stats.sourceid;
+      view.bitrate_bps = stats.audio_stats.bitrate_bps;
+      view.codec_name = "audio";
+    }
+
+    if (!view.source_id.empty()) {
+      const std::string source_key =
+          view.source_id + (view.input ? "|in" : "|out");
+      std::lock_guard<std::mutex> lock(instance_->stats_mutex_);
+      instance_->net_stats_[source_key] = view;
+    }
+  }
+
+ private:
+  static RtcConsoleApp* instance_;
+
+  rtc_console::AppOptions options_;
+  bool auto_open_room_ = false;
+  std::atomic<RtcServerConnectionState> server_state_{ServerDisconnected};
+  std::atomic<bool> auto_room_opened_{false};
+  std::chrono::steady_clock::time_point last_auto_open_attempt_{};
+  std::atomic<uint64_t> remote_video_frames_{0};
+  std::atomic<uint64_t> remote_audio_frames_{0};
+  std::atomic<uint64_t> remote_video_frame_seq_{0};
+  std::atomic<bool> pending_reset_session_state_{false};
+  std::atomic<bool> pending_reset_vehicle_control_{false};
+  rtc_console::VehicleControlTargetRegistry vehicle_control_targets_;
+  RtcAudioPlayer remote_audio_player_;
+  SDLOpenGLWindow* ui_window_ = nullptr;
+
+  std::mutex log_mutex_;
+  std::vector<std::string> logs_;
+  rtc_console::VehicleStateLogLimiter vehicle_state_log_limiter_;
+  bool auto_scroll_ = true;
+  bool show_netstats_ = false;
+  bool show_eventlog_ = false;
+  bool focus_netstats_hint_ = false;
+  bool focus_eventlog_hint_ = false;
+  bool vehicle_control_enabled_ = false;
+  bool vehicle_keyboard_active_ = false;
+  bool vehicle_gamepad_active_ = false;
+  bool last_gamepad_x_down_ = false;
+  bool last_gamepad_b_down_ = false;
+  std::atomic<bool> yolo_enabled_{false};
+  std::atomic<bool> yolo_status_known_{false};
+  std::atomic<bool> yolo_toggle_pending_{false};
+  std::atomic<bool> yolo_toggle_queued_{false};
+  std::atomic<uint64_t> yolo_control_seq_{1};
+  uint64_t last_yolo_status_query_ms_ = 0;
+  float vehicle_throttle_ = 0.5f;
+  rtc_console::VehicleControlInput vehicle_keyboard_input_;
+  rtc_console::VehicleControlInput vehicle_gamepad_input_;
+  rtc_console::VehicleControlInput vehicle_input_;
+  SDL_Gamepad* gamepad_ = nullptr;
+  uint64_t last_gamepad_throttle_change_ms_ = 0;
+  rtc_console::GamepadDogActionState gamepad_dog_actions_;
+  rtc_console::VehicleEventAckTracker vehicle_event_acks_;
+  uint64_t vehicle_control_seq_ = 1;
+  uint64_t vehicle_event_request_id_ = 1;
+  uint64_t last_vehicle_control_sent_ms_ = 0;
+  uint64_t last_vehicle_send_error_log_ms_ = 0;
+  bool has_last_vehicle_command_ = false;
+  vts_rtc::vehicle::DriveCommand last_vehicle_command_;
+
+  std::mutex stats_mutex_;
+  std::map<std::string, NetStatsView> net_stats_;
+
+  std::mutex video_mutex_;
+  std::map<std::string, std::shared_ptr<VideoFrameView>> remote_video_frames_by_source_;
+  std::map<std::string, VideoTextureView> video_textures_;
+  std::mutex vision_detection_mutex_;
+  std::map<std::string, VisionDetectionOverlayView> vision_detections_by_source_;
+  std::map<uint32_t, std::string> vision_class_labels_by_id_;
+  std::mutex edge_feedback_mutex_;
+  std::map<uint32_t, EdgeFeedbackView> edge_feedback_by_session_;
+  bool render_lr_pixel_interleave_ = false;
+  bool render_2d_view_ = false;
+  float panel_left_ = kPanelLeft;
+  float panel_width_ = kMainWindowWidth - kPanelLeft * 2.0f;
+  float control_panel_top_ = kPanelTop;
+  float control_panel_height_ = 273.0f;
+  float video_panel_top_ = control_panel_top_ + control_panel_height_ + kPanelGap;
+  float video_panel_height_ = 595.0f;
+  std::string fullscreen_video_stream_key_;
+  bool focus_fullscreen_video_ = false;
+  bool fullscreen_video_window_forced_ = false;
+  bool fullscreen_video_window_was_fullscreen_ = false;
+
+  bool rtc_inited_ = false;
+  bool video_source_added_ = false;
+  bool audio_source_added_ = false;
+
+  std::vector<std::string> video_sources_ = {"Local YUV420p"};
+  int selected_video_source_ = 0;
+
+  std::vector<std::string> rooms_;
+  int selected_room_ = -1;
+
+  char open_room_id_[128];
+
+  std::string rtc_cfg_path_;
+  std::string pcm_path_;
+  std::string yuv_path_;
+
+  std::atomic<bool> stop_media_feed_{false};
+  std::thread audio_thread_;
+  std::thread video_thread_;
+
+  std::vector<RtcPCMData> pcm_frames_;
+  std::vector<RtcYUV420pFrame> yuv_frames_;
+};
+
+RtcConsoleApp* RtcConsoleApp::instance_ = nullptr;
+
+}  // namespace
+
+int main(int argc, char** argv) {
+  try {
+    const rtc_console::AppOptions options =
+        rtc_console::ParseOptions(argc, argv);
+    if (options.show_help) {
+      rtc_console::PrintUsage(argv[0]);
+      return 0;
+    }
+
+    RtcConsoleApp app(options);
+    if (!app.Init()) {
+      return 1;
+    }
+    app.Run();
+    return 0;
+  } catch (const std::exception& ex) {
+    std::cerr << "rtc_console: " << ex.what() << std::endl;
+    rtc_console::PrintUsage(argv[0]);
+    return 1;
+  }
+}
