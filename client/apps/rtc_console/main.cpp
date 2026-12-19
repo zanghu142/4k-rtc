@@ -1,5 +1,7 @@
 #include "c_rtc.h"
 #include "rtc_console_options.h"
+#include "stereo_display_geometry.h"
+#include "stereo_gpu_renderer.h"
 #include "rtc_vehicle_protocol/vehicle_control_protocol.h"
 #include "rtc_vision/vision_detection_codec.h"
 #include "rtc_vision/yolo_control_protocol.h"
@@ -731,6 +733,22 @@ class SDLOpenGLWindow {
 
   int width() const { return width_; }
   int height() const { return height_; }
+  int framebuffer_width() const {
+    int width = 0;
+    int height = 0;
+    if (window_) {
+      SDL_GetWindowSizeInPixels(window_, &width, &height);
+    }
+    return width;
+  }
+  int framebuffer_height() const {
+    int width = 0;
+    int height = 0;
+    if (window_) {
+      SDL_GetWindowSizeInPixels(window_, &width, &height);
+    }
+    return height;
+  }
   SDL_Window* window() const { return window_; }
   SDL_GLContext gl_context() const { return gl_context_; }
 
@@ -811,6 +829,10 @@ class RtcConsoleApp {
       window.Shutdown();
       return;
     }
+    if (!stereo_gpu_renderer_.Initialize()) {
+      AppendLog(std::string("GPU stereo renderer unavailable; using the CPU fallback: ") +
+                stereo_gpu_renderer_.error_message());
+    }
 
     bool should_close = false;
     auto last_tick = std::chrono::steady_clock::now();
@@ -825,21 +847,23 @@ class RtcConsoleApp {
         delta = 1.0f / 60.0f;
       }
 
-      io.DisplaySize = ImVec2(static_cast<float>(window.width()),
-                              static_cast<float>(window.height()));
       io.DeltaTime = delta;
 
       window.PumpEvents(io, &should_close);
+      io.DisplaySize = ImVec2(static_cast<float>(window.width()),
+                              static_cast<float>(window.height()));
 
       ImGui_ImplSDL3_NewFrame();
       ImGui_ImplOpenGL3_NewFrame();
+      stereo_gpu_renderer_.BeginFrame();
       ImGui::NewFrame();
 
       DrawUi();
       TickVehicleControl(SteadyTimeMs());
 
       ImGui::Render();
-      glViewport(0, 0, window.width(), window.height());
+      glViewport(0, 0, window.framebuffer_width(),
+                 window.framebuffer_height());
       glClearColor(0.10f, 0.11f, 0.14f, 1.0f);
       glClear(GL_COLOR_BUFFER_BIT);
       ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
@@ -849,6 +873,7 @@ class RtcConsoleApp {
     }
 
     ReleaseVideoTextures();
+    stereo_gpu_renderer_.Shutdown();
     ui_window_ = nullptr;
     CloseGamepad();
     ImGui_ImplSDL3_Shutdown();
@@ -1918,11 +1943,42 @@ class RtcConsoleApp {
       render_lr_pixel_interleave_ = !render_lr_pixel_interleave_;
     }
     ImGui::SameLine();
+    if (ImGui::Button("Normal")) {
+      stereo_test_pattern_ = rtc_console::StereoTestPattern::kNormal;
+    }
+    ImGui::SameLine();
+    ImGui::BeginDisabled(!stereo_gpu_renderer_.available());
+    if (ImGui::Button("Left White")) {
+      render_lr_pixel_interleave_ = true;
+      render_2d_view_ = false;
+      stereo_test_pattern_ = rtc_console::StereoTestPattern::kLeftWhite;
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("Right White")) {
+      render_lr_pixel_interleave_ = true;
+      render_2d_view_ = false;
+      stereo_test_pattern_ = rtc_console::StereoTestPattern::kRightWhite;
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("Grid Test")) {
+      render_lr_pixel_interleave_ = true;
+      render_2d_view_ = false;
+      stereo_test_pattern_ = rtc_console::StereoTestPattern::kGrid;
+    }
+    ImGui::EndDisabled();
+    ImGui::SameLine();
     ImGui::TextDisabled(render_2d_view_
                             ? "View: 2D (left camera duplicated)"
                             : "View: Stereo");
     ImGui::SameLine();
     ImGui::TextDisabled("| Double-click a frame for full screen");
+    if (ui_window_) {
+      ImGui::TextDisabled("Framebuffer: %d x %d | GPU stereo: %s",
+                          ui_window_->framebuffer_width(),
+                          ui_window_->framebuffer_height(),
+                          stereo_gpu_renderer_.available() ? "ready"
+                                                           : "CPU fallback");
+    }
 
     ImGui::Separator();
 
@@ -2085,21 +2141,54 @@ class RtcConsoleApp {
 
     int render_width_pixels = 0;
     int render_height_pixels = 0;
+    ImVec2 image_min;
+    ImVec2 image_max;
     if (render_lr_pixel_interleave_) {
       const ImGuiIO& io = ImGui::GetIO();
-      const float fb_scale_x =
-          io.DisplayFramebufferScale.x > 0.0f ? io.DisplayFramebufferScale.x : 1.0f;
-      const float fb_scale_y =
-          io.DisplayFramebufferScale.y > 0.0f ? io.DisplayFramebufferScale.y : 1.0f;
-      render_width_pixels =
-          std::max(1, static_cast<int>(std::lround(draw_width * fb_scale_x)));
-      render_height_pixels =
-          std::max(1, static_cast<int>(std::lround(draw_height * fb_scale_y)));
+      const ImGuiViewport* main_viewport = ImGui::GetMainViewport();
+      const ImVec2 display_pos = main_viewport ? main_viewport->Pos
+                                               : ImVec2(0.0f, 0.0f);
+      const ImVec2 framebuffer_scale =
+          main_viewport ? main_viewport->FramebufferScale
+                        : io.DisplayFramebufferScale;
+      const float fb_scale_x = framebuffer_scale.x > 0.0f
+                                   ? framebuffer_scale.x
+                                   : 1.0f;
+      const float fb_scale_y = framebuffer_scale.y > 0.0f
+                                   ? framebuffer_scale.y
+                                   : 1.0f;
+      const int area_x = static_cast<int>(
+          std::lround((box_min.x - display_pos.x) * fb_scale_x));
+      const int area_y = static_cast<int>(
+          std::lround((box_min.y - display_pos.y) * fb_scale_y));
+      const int area_max_x = static_cast<int>(
+          std::lround((box_max.x - display_pos.x) * fb_scale_x));
+      const int area_max_y = static_cast<int>(
+          std::lround((box_max.y - display_pos.y) * fb_scale_y));
+      const rtc_console::StereoDisplayRect target =
+          rtc_console::FitStereoDisplayRect(
+              area_x, area_y, area_max_x - area_x, area_max_y - area_y,
+              static_cast<int>(frame.width), static_cast<int>(frame.height));
+      render_width_pixels = target.width;
+      render_height_pixels = target.height;
+      image_min = ImVec2(display_pos.x + target.x / fb_scale_x,
+                         display_pos.y + target.y / fb_scale_y);
+      image_max = ImVec2(image_min.x + target.width / fb_scale_x,
+                         image_min.y + target.height / fb_scale_y);
       draw_width = static_cast<float>(render_width_pixels) / fb_scale_x;
       draw_height = static_cast<float>(render_height_pixels) / fb_scale_y;
+    } else {
+      const float offset_x = (box_size.x - draw_width) * 0.5f;
+      const float offset_y = (box_size.y - draw_height) * 0.5f;
+      image_min = ImVec2(box_min.x + offset_x, box_min.y + offset_y);
+      image_max = ImVec2(image_min.x + draw_width, image_min.y + draw_height);
     }
 
-    UpdateTextureFromFrame(frame, render_width_pixels, render_height_pixels);
+    const bool gpu_stereo =
+        render_lr_pixel_interleave_ && !render_2d_view_ &&
+        stereo_gpu_renderer_.available();
+    UpdateTextureFromFrame(frame, render_width_pixels, render_height_pixels,
+                           gpu_stereo);
 
     const auto tex_it = video_textures_.find(frame.stream_key);
     if (tex_it == video_textures_.end() || tex_it->second.texture == 0) {
@@ -2110,16 +2199,29 @@ class RtcConsoleApp {
       return;
     }
 
-    const float offset_x = (box_size.x - draw_width) * 0.5f;
-    const float offset_y = (box_size.y - draw_height) * 0.5f;
-    const ImVec2 image_min(box_min.x + offset_x, box_min.y + offset_y);
-    const ImVec2 image_max(image_min.x + draw_width, image_min.y + draw_height);
     draw_list->PushClipRect(box_min, box_max, true);
-    draw_list->AddImage((ImTextureID)(intptr_t)tex_it->second.texture, image_min,
-                        image_max, ImVec2(0, 0), ImVec2(1, 1));
-    DrawVisionDetectionOverlay(frame, image_min, image_max, draw_list,
-                               tex_it->second.uploaded_with_lr_interleave,
-                               tex_it->second.uploaded_as_2d);
+    if (gpu_stereo) {
+      const ImGuiIO& io = ImGui::GetIO();
+      const ImGuiViewport* main_viewport = ImGui::GetMainViewport();
+      const ImVec2 display_pos = main_viewport ? main_viewport->Pos
+                                               : ImVec2(0.0f, 0.0f);
+      const ImVec2 framebuffer_scale =
+          main_viewport ? main_viewport->FramebufferScale
+                        : io.DisplayFramebufferScale;
+      stereo_gpu_renderer_.AddInterleavedImage(
+          draw_list, tex_it->second.texture, static_cast<int>(frame.width),
+          static_cast<int>(frame.height), image_min, image_max,
+          ui_window_->framebuffer_width(), ui_window_->framebuffer_height(),
+          display_pos, framebuffer_scale, stereo_test_pattern_);
+    } else {
+      draw_list->AddImage((ImTextureID)(intptr_t)tex_it->second.texture,
+                          image_min, image_max, ImVec2(0, 0), ImVec2(1, 1));
+    }
+    if (stereo_test_pattern_ == rtc_console::StereoTestPattern::kNormal) {
+      DrawVisionDetectionOverlay(frame, image_min, image_max, draw_list,
+                                 tex_it->second.uploaded_with_lr_interleave,
+                                 tex_it->second.uploaded_as_2d);
+    }
     draw_list->PopClipRect();
     draw_list->AddRect(box_min, box_max,
                        hovered || fullscreen_mode
@@ -2687,7 +2789,8 @@ class RtcConsoleApp {
 
   void UpdateTextureFromFrame(const VideoFrameView& frame,
                               int render_width_pixels,
-                              int render_height_pixels) {
+                              int render_height_pixels,
+                              bool gpu_stereo) {
     if (frame.buffer.empty() || frame.width == 0 || frame.height == 0 ||
         frame.dimension < 4) {
       return;
@@ -2709,7 +2812,7 @@ class RtcConsoleApp {
     }
 
     const unsigned char* upload_data = frame.buffer.data();
-    bool uploaded_with_lr_interleave = false;
+    bool uploaded_with_lr_interleave = gpu_stereo;
     bool uploaded_as_2d = false;
     int upload_width = static_cast<int>(frame.width);
     int upload_height = static_cast<int>(frame.height);
@@ -2717,7 +2820,7 @@ class RtcConsoleApp {
         DuplicateLeftEyeAcrossFrame(frame, &texture_view.remapped_buffer)) {
       upload_data = texture_view.remapped_buffer.data();
       uploaded_as_2d = true;
-    } else if (render_lr_pixel_interleave_ &&
+    } else if (render_lr_pixel_interleave_ && !gpu_stereo &&
         render_width_pixels > 0 && render_height_pixels > 0 &&
         RasterizeFrameToRenderedHorizontalInterleave(
             frame, static_cast<size_t>(render_width_pixels),
@@ -3643,12 +3746,15 @@ class RtcConsoleApp {
   std::mutex video_mutex_;
   std::map<std::string, std::shared_ptr<VideoFrameView>> remote_video_frames_by_source_;
   std::map<std::string, VideoTextureView> video_textures_;
+  rtc_console::StereoGpuRenderer stereo_gpu_renderer_;
   std::mutex vision_detection_mutex_;
   std::map<std::string, VisionDetectionOverlayView> vision_detections_by_source_;
   std::map<uint32_t, std::string> vision_class_labels_by_id_;
   std::mutex edge_feedback_mutex_;
   std::map<uint32_t, EdgeFeedbackView> edge_feedback_by_session_;
-  bool render_lr_pixel_interleave_ = false;
+  bool render_lr_pixel_interleave_ = true;
+  rtc_console::StereoTestPattern stereo_test_pattern_ =
+      rtc_console::StereoTestPattern::kNormal;
   bool render_2d_view_ = false;
   float panel_left_ = kPanelLeft;
   float panel_width_ = kMainWindowWidth - kPanelLeft * 2.0f;

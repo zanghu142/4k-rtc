@@ -9,6 +9,7 @@ target("rtc_console")
 
     add_files(
         vtsrtc_path("client", "apps", "rtc_console", "main.cpp"),
+        vtsrtc_path("client", "apps", "rtc_console", "stereo_gpu_renderer.cpp"),
         vtsrtc_path("client", "apps", "rtc_console", "rtc_console_options.cpp"),
         vtsrtc_path("client", "apps", "rtc_console", "vehicle_control_sender.cpp"),
         vtsrtc_path("client", "apps", "rtc_console", "vehicle_state_log_limiter.cpp")
@@ -53,6 +54,13 @@ target("rtc_console_options_tests")
     if vtsrtc_on_windows() then
         add_cxflags("/utf-8", {force = true})
     end
+
+target("rtc_console_stereo_display_tests")
+    set_kind("binary")
+    set_default(false)
+    add_files(vtsrtc_path(
+        "client", "apps", "rtc_console", "stereo_display_geometry_tests.cpp"))
+    add_includedirs(vtsrtc_path("client", "apps", "rtc_console"))
 
 target("rtc_console_vehicle_state_log_tests")
     set_kind("binary")
