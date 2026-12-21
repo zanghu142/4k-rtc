@@ -22,6 +22,11 @@ xmake b rtc_console
 xmake r rtc_console
 ```
 
+构建 `rtc_console` 时，xmake 会将 `config/rtc.cfg` 和
+`config/stereo_fisheye_extrinsics.yml` 复制到可执行程序所在目录。
+Windows Release 默认输出到 `build/runtime/release/`。需要长期保留的配置请修改
+`config/` 下的源文件，重新构建会覆盖输出目录中的同名文件。
+
 `rtc_console` 房间输入框读取配置文件的 `console.room`，当前示例为 `test`；使用 `--room` 可指定其他房间：
 
 ```sh
