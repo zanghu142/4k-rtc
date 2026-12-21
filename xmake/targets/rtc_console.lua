@@ -2,10 +2,13 @@ target("rtc_console")
     set_kind("binary")
     vtsrtc_add_client_dependency()
     add_deps("rtc_vision_detection_protocol")
-    add_packages("imgui")
+    add_packages("imgui", "yaml-cpp")
+    add_installfiles(vtsrtc_path("config", "stereo_fisheye_extrinsics.yml"),
+                     {prefixdir = "config"})
 
     add_files(
         vtsrtc_path("client", "apps", "rtc_console", "main.cpp"),
+        vtsrtc_path("client", "apps", "rtc_console", "fisheye_rectification.cpp"),
         vtsrtc_path("client", "apps", "rtc_console", "stereo_gpu_renderer.cpp"),
         vtsrtc_path("client", "apps", "rtc_console", "rtc_console_options.cpp")
     )
@@ -35,6 +38,19 @@ target("rtc_console")
                 end
             end
         end)
+    end
+
+target("rtc_console_fisheye_tests")
+    set_kind("binary")
+    set_default(false)
+    set_rundir(os.projectdir())
+    add_packages("yaml-cpp")
+    add_files(
+        vtsrtc_path("client", "apps", "rtc_console", "fisheye_rectification.cpp"),
+        vtsrtc_path("client", "apps", "rtc_console", "fisheye_tests.cpp")
+    )
+    if vtsrtc_on_windows() then
+        add_cxflags("/utf-8", {force = true})
     end
 
 target("rtc_console_options_tests")

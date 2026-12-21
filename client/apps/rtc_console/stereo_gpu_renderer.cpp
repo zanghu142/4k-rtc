@@ -33,6 +33,7 @@ using GetUniformLocationFn = GLint(APIENTRY*)(GLuint, const GLchar*);
 using Uniform1iFn = void(APIENTRY*)(GLint, GLint);
 using Uniform2fFn = void(APIENTRY*)(GLint, GLfloat, GLfloat);
 using Uniform4fFn = void(APIENTRY*)(GLint, GLfloat, GLfloat, GLfloat, GLfloat);
+using Uniform4fvFn = void(APIENTRY*)(GLint, GLsizei, const GLfloat*);
 using DrawArraysFn = void(APIENTRY*)(GLenum, GLint, GLsizei);
 using ActiveTextureFn = void(APIENTRY*)(GLenum);
 
@@ -63,6 +64,7 @@ struct GlFunctions {
   Uniform1iFn uniform_1i = nullptr;
   Uniform2fFn uniform_2f = nullptr;
   Uniform4fFn uniform_4f = nullptr;
+  Uniform4fvFn uniform_4fv = nullptr;
   DrawArraysFn draw_arrays = nullptr;
   ActiveTextureFn active_texture = nullptr;
 
@@ -87,6 +89,7 @@ struct GlFunctions {
            LoadGlFunction("glUniform1i", &uniform_1i) &&
            LoadGlFunction("glUniform2f", &uniform_2f) &&
            LoadGlFunction("glUniform4f", &uniform_4f) &&
+           LoadGlFunction("glUniform4fv", &uniform_4fv) &&
            LoadGlFunction("glDrawArrays", &draw_arrays) &&
            LoadGlFunction("glActiveTexture", &active_texture);
   }
@@ -102,62 +105,82 @@ const char* kVertexShader =
     "  gl_Position = vec4(p, 0.0, 1.0);\n"
     "}\n";
 
-const char* kFragmentShader =
-    "#version 130\n"
-    "out vec4 frag_color;\n"
-    "uniform sampler2D u_texture;\n"
-    "uniform vec4 u_bounds;\n"
-    "uniform vec2 u_source_size;\n"
-    "uniform int u_framebuffer_height;\n"
-    "uniform int u_pattern;\n"
-    "void main() {\n"
-    "  float x = floor(gl_FragCoord.x);\n"
-    "  bool left_eye = (mod(x, 2.0) < 1.0);\n"
-    "  if (u_pattern == 1 || u_pattern == 2) {\n"
-    "    bool white_eye = (u_pattern == 1) == left_eye;\n"
-    "    frag_color = white_eye ? vec4(1.0) : vec4(0.0, 0.0, 0.0, 1.0);\n"
-    "    return;\n"
-    "  }\n"
-    "  float y = float(u_framebuffer_height) - gl_FragCoord.y;\n"
-    "  vec2 size = max(u_bounds.zw - u_bounds.xy, vec2(1.0));\n"
-    "  vec2 local = clamp((vec2(gl_FragCoord.x, y) - u_bounds.xy) / size,\n"
-    "                    vec2(0.0), vec2(0.999999));\n"
-    "  if (u_pattern == 3) {\n"
-    "    float eye_x = fract(local.x * 0.5) * 24.0;\n"
-    "    float eye_y = local.y * 14.0;\n"
-    "    bool line = fract(eye_x) < 0.035 || fract(eye_y) < 0.035;\n"
-    "    float mark = line ? 1.0 : 0.04;\n"
-    "    frag_color = vec4(mark, mark, mark, 1.0);\n"
-    "    return;\n"
-    "  }\n"
-    "  float eye_width = u_source_size.x * 0.5;\n"
-    "  float eye_left = left_eye ? 0.0 : eye_width;\n"
-    "  float first_eye_x = floor(u_bounds.x);\n"
-    "  float first_left_col = first_eye_x + mod(0.0 - mod(first_eye_x, 2.0) + 2.0, 2.0);\n"
-    "  float first_right_col = first_eye_x + mod(1.0 - mod(first_eye_x, 2.0) + 2.0, 2.0);\n"
-    "  float first_eye_col = left_eye ? first_left_col : first_right_col;\n"
-    "  float eye_columns = max(1.0, ceil((u_bounds.z - first_eye_col) / 2.0));\n"
-    "  float eye_col = floor(max(0.0, x - first_eye_col) * 0.5);\n"
-    "  float src_x = (eye_col + 0.5) * eye_width / eye_columns;\n"
-    "  float src_y = local.y * u_source_size.y;\n"
-    "  float footprint_x = eye_width > eye_columns ? eye_width / eye_columns : 0.0;\n"
-    "  float footprint_y = u_source_size.y > size.y ? u_source_size.y / size.y : 0.0;\n"
-    "  float min_x = 0.5;\n"
-    "  float max_x = eye_width - 0.5;\n"
-    "  float min_y = 0.5;\n"
-    "  float max_y = u_source_size.y - 0.5;\n"
-    "  vec4 color = vec4(0.0);\n"
-    "  for (int iy = 0; iy < 2; ++iy) {\n"
-    "    for (int ix = 0; ix < 2; ++ix) {\n"
-    "      float sx = clamp(src_x + (float(ix) - 0.5) * footprint_x * 0.5, min_x, max_x);\n"
-    "      float sy = clamp(src_y + (float(iy) - 0.5) * footprint_y * 0.5, min_y, max_y);\n"
-    "      vec2 uv = vec2((eye_left + sx) / u_source_size.x,\n"
-    "                     sy / u_source_size.y);\n"
-    "      color += texture2D(u_texture, uv);\n"
-    "    }\n"
-    "  }\n"
-    "  frag_color = color * 0.25;\n"
-    "}\n";
+const char* kFragmentShader = R"glsl(#version 130
+out vec4 frag_color;
+uniform sampler2D u_texture;
+uniform vec4 u_bounds;
+uniform vec2 u_source_size;
+uniform int u_framebuffer_height;
+uniform int u_pattern;
+uniform int u_interleave;
+uniform vec4 u_view;
+uniform vec4 u_camera[10];
+
+vec2 sourceUV(vec2 p, bool left_eye) {
+  if (u_view.z <= 0.0) return p;
+  int base = left_eye ? 0 : 5;
+  vec4 k = u_camera[base];
+  vec4 d = u_camera[base + 1];
+  vec3 ray = vec3(u_view.xy + p * u_view.zw, 1.0);
+  mat3 inverse_rotation = mat3(u_camera[base + 2].xyz,
+                               u_camera[base + 3].xyz,
+                               u_camera[base + 4].xyz);
+  vec3 q = inverse_rotation * ray;
+  float r = length(q.xy);
+  float angle = atan(r, q.z);
+  float t = angle * angle;
+  float scale = angle * (1.0 + t * (d.x + t * (d.y + t * (d.z + t * d.w))));
+  return k.zw + k.xy * q.xy * (scale / max(r, 1e-8));
+}
+
+void main() {
+  float x = floor(gl_FragCoord.x);
+  bool left_eye = (mod(x, 2.0) < 1.0);
+  if (u_pattern == 1 || u_pattern == 2) {
+    bool white_eye = (u_pattern == 1) == left_eye;
+    frag_color = white_eye ? vec4(1.0) : vec4(0.0, 0.0, 0.0, 1.0);
+    return;
+  }
+  float y = float(u_framebuffer_height) - gl_FragCoord.y;
+  vec2 size = max(u_bounds.zw - u_bounds.xy, vec2(1.0));
+  vec2 local = clamp((vec2(gl_FragCoord.x, y) - u_bounds.xy) / size,
+                    vec2(0.0), vec2(0.999999));
+  if (u_pattern == 3) {
+    float eye_x = fract(local.x * 0.5) * 24.0;
+    float eye_y = local.y * 14.0;
+    bool line = fract(eye_x) < 0.035 || fract(eye_y) < 0.035;
+    float mark = line ? 1.0 : 0.04;
+    frag_color = vec4(mark, mark, mark, 1.0);
+    return;
+  }
+
+  vec2 eye_size = u_source_size * vec2(0.5, 1.0);
+  float columns = floor(size.x * 0.5);
+  float column = floor((x - u_bounds.x) * 0.5);
+  if (u_interleave == 0) {
+    left_eye = x - u_bounds.x < columns;
+    column = x - u_bounds.x - (left_eye ? 0.0 : columns);
+    if (!left_eye) columns = size.x - columns;
+  } else {
+    columns = floor((size.x + 1.0 - mod(x - u_bounds.x, 2.0)) * 0.5);
+  }
+  vec2 count = vec2(max(columns, 1.0), size.y);
+  vec2 center = vec2((column + 0.5) / count.x, local.y);
+  vec2 footprint = step(eye_size, count);
+  vec2 offset = (1.0 - footprint) * 0.25 / count;
+  vec2 margin = 0.5 / eye_size;
+  vec4 color = vec4(0.0);
+  for (int iy = 0; iy < 2; ++iy) {
+    for (int ix = 0; ix < 2; ++ix) {
+      vec2 p = center + (vec2(ix, iy) * 2.0 - 1.0) * offset;
+      vec2 uv = clamp(sourceUV(p, left_eye), margin, 1.0 - margin);
+      uv.x = uv.x * 0.5 + (left_eye ? 0.0 : 0.5);
+      color += texture2D(u_texture, uv);
+    }
+  }
+  frag_color = color * 0.25;
+}
+)glsl";
 
 std::string ShaderLog(GlFunctions* gl, GLuint shader) {
   GLint length = 0;
@@ -195,6 +218,9 @@ struct StereoGpuRenderer::Impl {
     int framebuffer_height = 0;
     ImVec4 bounds;
     ImVec4 clip_rect;
+    bool interleave = true;
+    RectifiedView view;
+    const FisheyeRectification* calibration = nullptr;
     StereoTestPattern pattern = StereoTestPattern::kNormal;
   };
 
@@ -205,6 +231,9 @@ struct StereoGpuRenderer::Impl {
   GLint bounds_uniform = -1;
   GLint source_size_uniform = -1;
   GLint framebuffer_height_uniform = -1;
+  GLint interleave_uniform = -1;
+  GLint view_uniform = -1;
+  GLint camera_uniform = -1;
   GLint pattern_uniform = -1;
   bool ready = false;
   std::string diagnostic;
@@ -258,6 +287,28 @@ struct StereoGpuRenderer::Impl {
                             data->framebuffer_height);
     renderer->gl.uniform_1i(renderer->pattern_uniform,
                             static_cast<int>(data->pattern));
+    renderer->gl.uniform_1i(renderer->interleave_uniform, data->interleave);
+    const auto& view = data->view;
+    renderer->gl.uniform_4f(renderer->view_uniform, static_cast<float>(view.left),
+                            static_cast<float>(view.top), static_cast<float>(view.width),
+                            static_cast<float>(view.height));
+    if (data->calibration) {
+      // 每眼依次上传归一化内参、四个畸变系数和旋转矩阵的三行。
+      // GLSL 按列构造矩阵，恰好得到反投影用的转置矩阵。
+      GLfloat camera[40] = {};
+      for (int i = 0; i < 2; ++i) {
+        auto* dst = camera + 20 * i;
+        const auto& eye = data->calibration->eye(i);
+        for (int j = 0; j < 4; ++j) {
+          dst[j] = static_cast<GLfloat>(eye.intrinsics[j]);
+          dst[4 + j] = static_cast<GLfloat>(eye.distortion[j]);
+        }
+        for (int j = 0; j < 9; ++j) {
+          dst[8 + (j / 3) * 4 + j % 3] = static_cast<GLfloat>(eye.rotation[j]);
+        }
+      }
+      renderer->gl.uniform_4fv(renderer->camera_uniform, 10, camera);
+    }
     renderer->gl.draw_arrays(GL_TRIANGLES, 0, 3);
   }
 };
@@ -337,6 +388,11 @@ bool StereoGpuRenderer::Initialize() {
       impl_->gl.get_uniform_location(impl_->program, "u_source_size");
   impl_->framebuffer_height_uniform =
       impl_->gl.get_uniform_location(impl_->program, "u_framebuffer_height");
+  impl_->interleave_uniform =
+      impl_->gl.get_uniform_location(impl_->program, "u_interleave");
+  impl_->view_uniform = impl_->gl.get_uniform_location(impl_->program, "u_view");
+  impl_->camera_uniform =
+      impl_->gl.get_uniform_location(impl_->program, "u_camera[0]");
   impl_->pattern_uniform =
       impl_->gl.get_uniform_location(impl_->program, "u_pattern");
   impl_->gl.gen_vertex_arrays(1, &impl_->vertex_array);
@@ -344,7 +400,8 @@ bool StereoGpuRenderer::Initialize() {
                  impl_->bounds_uniform >= 0 &&
                  impl_->source_size_uniform >= 0 &&
                  impl_->framebuffer_height_uniform >= 0 &&
-                 impl_->pattern_uniform >= 0;
+                 impl_->interleave_uniform >= 0 && impl_->view_uniform >= 0 &&
+                 impl_->camera_uniform >= 0 && impl_->pattern_uniform >= 0;
   if (!impl_->ready) {
     impl_->diagnostic = "failed to initialize stereo shader uniforms or VAO";
   } else {
@@ -378,7 +435,7 @@ const std::string& StereoGpuRenderer::error_message() const {
   return impl_ ? impl_->diagnostic : kNoRenderer;
 }
 
-void StereoGpuRenderer::AddInterleavedImage(
+void StereoGpuRenderer::AddStereoImage(
     ImDrawList* draw_list,
     unsigned int texture,
     int source_width,
@@ -389,7 +446,10 @@ void StereoGpuRenderer::AddInterleavedImage(
     int framebuffer_height,
     const ImVec2& display_pos,
     const ImVec2& framebuffer_scale,
-    StereoTestPattern pattern) {
+    StereoTestPattern pattern,
+    bool interleave,
+    const FisheyeRectification* calibration,
+    const RectifiedView& view) {
   if (!available() || !draw_list || framebuffer_width <= 0 ||
       framebuffer_height <= 0 || image_max.x <= image_min.x ||
       image_max.y <= image_min.y) {
@@ -403,7 +463,10 @@ void StereoGpuRenderer::AddInterleavedImage(
   data->source_height = source_height;
   data->framebuffer_width = framebuffer_width;
   data->framebuffer_height = framebuffer_height;
-  data->pattern = pattern;
+  data->pattern = interleave ? pattern : StereoTestPattern::kNormal;
+  data->interleave = interleave;
+  data->calibration = calibration;
+  data->view = calibration ? view : RectifiedView{};
   data->bounds = ImVec4(
       std::floor((image_min.x - display_pos.x) * framebuffer_scale.x + 0.5f),
       std::floor((image_min.y - display_pos.y) * framebuffer_scale.y + 0.5f),

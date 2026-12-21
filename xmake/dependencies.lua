@@ -6,6 +6,7 @@ add_requires("nanopb 0.4.9", {
     configs = {generator = has_config("enable_nanopb_generator")}
 })
 add_requires("nlohmann_json 3.12.0")
+add_requires("yaml-cpp 0.8.0")
 add_requires("openssl 1.1.1-h")
 
 function vtsrtc_webrtc_root_dir()

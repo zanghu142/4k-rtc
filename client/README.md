@@ -55,6 +55,29 @@ xmake r rtc_console --no-render --room my-room
 ./build/runtime/rtc_console --no-render --room my-room
 ```
 
+#### 双目鱼眼校正
+
+操作端默认勾选 `Fisheye correction`，取消勾选可对照原图。标定文件为
+`config/stereo_fisheye_extrinsics.yml`，安装后位于安装目录下的 `config/`。
+操作端先从当前工作目录查找，再查找程序目录及其上级目录。启动日志记录选用的文件。
+标定文件缺失、校验失败或 GPU 渲染不可用时显示未校正画面。
+
+输入应为与标定时相同视场的 `merged_image`，左眼在左半幅，右眼在右半幅。
+支持整幅缩放，采集端若已裁切、交换左右眼或更换镜头，需要同步调整标定。
+操作端使用各眼内参、四个鱼眼畸变系数及 `R1`、`R2` 做去畸变和极线校正，
+再用相同焦距和主点投影到两眼共同有效的矩形内。对应点在同一行，保留水平视差。
+
+预览按共同画面的宽高比显示。双击全屏时，两眼按屏幕比例同步居中裁切并等比放大，
+避免黑边。`Source cropped` 表示当前显示范围反投影到原始图像后未覆盖的面积比例，
+分别显示左右眼和两眼平均值。`Kept` 表示平均保留比例。全屏时左上角显示更新后的裁切率。
+
+在仓库根目录运行校正测试可检查随附标定的有效范围、面积比例和双目对应点。
+
+```sh
+xmake b rtc_console_fisheye_tests
+xmake r rtc_console_fisheye_tests
+```
+
 ### rtc_edge
 
 `rtc_edge` 仅在 Linux/Jetson 构建，需要摄像头、CUDA 和对应的 NVIDIA SDK 环境。使用构建时复制到运行目录的默认 `rtc.cfg` 启动：

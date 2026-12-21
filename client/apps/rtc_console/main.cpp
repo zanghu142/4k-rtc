@@ -714,6 +714,10 @@ class RtcConsoleApp {
                 stereo_gpu_renderer_.error_message());
     }
 
+    std::string error;
+    if (!calibration_.Load(calibration_path_, &error)) {
+      AppendLog("Fisheye correction disabled: " + error);
+    }
     bool should_close = false;
     auto last_tick = std::chrono::steady_clock::now();
     ui_window_ = &window;
@@ -878,10 +882,13 @@ class RtcConsoleApp {
       current = JoinPath(current, "..");
     }
 
+    calibration_path_ = FindAsset("stereo_fisheye_extrinsics.yml", "config",
+                                  base_candidates);
     rtc_cfg_path_ = FindAsset("rtc.cfg", "config", base_candidates);
     pcm_path_ = FindAsset("8k16bit.pcm", "test_data", base_candidates);
     yuv_path_ = FindAsset("zjlabs.yuv", "test_data", base_candidates);
 
+    AppendLog(std::string("Fisheye calibration: ") + calibration_path_);
     AppendLog(std::string("rtc.cfg: ") + rtc_cfg_path_);
     AppendLog(std::string("8k16bit.pcm: ") + pcm_path_);
     AppendLog(std::string("zjlabs.yuv: ") + yuv_path_);
@@ -1115,6 +1122,11 @@ class RtcConsoleApp {
     return frame.source_id == kExternalVideoSource;
   }
 
+  bool Rectifying() const {
+    return rectify_ && calibration_.valid() && stereo_gpu_renderer_.available() &&
+           stereo_test_pattern_ == rtc_console::StereoTestPattern::kNormal;
+  }
+
   void DrawVideoPanel() {
     const ImGuiWindowFlags window_flags =
         ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoCollapse |
@@ -1161,6 +1173,19 @@ class RtcConsoleApp {
                                                            : "CPU fallback");
     }
 
+    if (calibration_.valid() && stereo_gpu_renderer_.available()) {
+      ImGui::Checkbox("Fisheye correction", &rectify_);
+      ImGui::SameLine();
+      if (Rectifying()) {
+        const auto& v = calibration_.view();
+        ImGui::Text("Source cropped: %.2f%%  (L %.2f%% / R %.2f%%)   Kept: %.2f%%",
+                    v.average_loss(), v.loss[0], v.loss[1], 100 - v.average_loss());
+      } else {
+        ImGui::TextDisabled(rectify_ ? "Test pattern" : "Original image");
+      }
+    } else {
+      ImGui::TextDisabled("Fisheye correction unavailable - see EventLog");
+    }
     ImGui::Separator();
 
     std::vector<std::shared_ptr<VideoFrameView>> frame_snapshot;
@@ -1246,7 +1271,11 @@ class RtcConsoleApp {
     const float clamped_max_height = std::max(1.0f, max_height);
 
     float aspect = 1.0f;
-    if (frame.width > 0 && frame.height > 0) {
+    if (Rectifying()) {
+      const auto& v = calibration_.view();
+      aspect = static_cast<float>(v.width / v.height) *
+               (render_lr_pixel_interleave_ ? 1.0f : 2.0f);
+    } else if (frame.width > 0 && frame.height > 0) {
       aspect = static_cast<float>(frame.width) / static_cast<float>(frame.height);
       if (aspect <= 0.0f) {
         aspect = 1.0f;
@@ -1309,7 +1338,8 @@ class RtcConsoleApp {
 
     float draw_width = box_size.x;
     float draw_height = box_size.y;
-    if (frame.width > 0 && frame.height > 0) {
+    const bool rectify = Rectifying();
+    if (!rectify && frame.width > 0 && frame.height > 0) {
       const float src_aspect =
           static_cast<float>(frame.width) / static_cast<float>(frame.height);
       const float box_aspect = box_size.x / box_size.y;
@@ -1324,7 +1354,7 @@ class RtcConsoleApp {
     int render_height_pixels = 0;
     ImVec2 image_min;
     ImVec2 image_max;
-    if (render_lr_pixel_interleave_) {
+    if (render_lr_pixel_interleave_ || rectify) {
       const ImGuiIO& io = ImGui::GetIO();
       const ImGuiViewport* main_viewport = ImGui::GetMainViewport();
       const ImVec2 display_pos = main_viewport ? main_viewport->Pos
@@ -1346,10 +1376,16 @@ class RtcConsoleApp {
           std::lround((box_max.x - display_pos.x) * fb_scale_x));
       const int area_max_y = static_cast<int>(
           std::lround((box_max.y - display_pos.y) * fb_scale_y));
-      const rtc_console::StereoDisplayRect target =
-          rtc_console::FitStereoDisplayRect(
-              area_x, area_y, area_max_x - area_x, area_max_y - area_y,
-              static_cast<int>(frame.width), static_cast<int>(frame.height));
+      rtc_console::StereoDisplayRect target{
+          area_x, area_y, area_max_x - area_x, area_max_y - area_y};
+      if (!rectify) {
+        target = rtc_console::FitStereoDisplayRect(
+            area_x, area_y, target.width, target.height,
+            static_cast<int>(frame.width), static_cast<int>(frame.height));
+      } else if (target.width > 1) {
+        // 两眼使用相同列数，避免奇数宽度引入半列偏差。
+        target.width += target.width % 2;
+      }
       render_width_pixels = target.width;
       render_height_pixels = target.height;
       image_min = ImVec2(display_pos.x + target.x / fb_scale_x,
@@ -1365,6 +1401,20 @@ class RtcConsoleApp {
       image_max = ImVec2(image_min.x + draw_width, image_min.y + draw_height);
     }
 
+    rtc_console::RectifiedView view;
+    if (rectify) {
+      view = calibration_.view();
+      if (fullscreen_mode && render_height_pixels > 0 && render_width_pixels > 0) {
+        const double aspect = static_cast<double>(render_width_pixels) /
+                              render_height_pixels /
+                              (render_lr_pixel_interleave_ ? 1.0 : 2.0);
+        if (fullscreen_aspect_ != aspect) {
+          fullscreen_view_ = calibration_.Fill(aspect);
+          fullscreen_aspect_ = aspect;
+        }
+        view = fullscreen_view_;
+      }
+    }
     const bool gpu_stereo =
         render_lr_pixel_interleave_ && stereo_gpu_renderer_.available();
     UpdateTextureFromFrame(frame, render_width_pixels, render_height_pixels,
@@ -1380,7 +1430,7 @@ class RtcConsoleApp {
     }
 
     draw_list->PushClipRect(box_min, box_max, true);
-    if (gpu_stereo) {
+    if (gpu_stereo || rectify) {
       const ImGuiIO& io = ImGui::GetIO();
       const ImGuiViewport* main_viewport = ImGui::GetMainViewport();
       const ImVec2 display_pos = main_viewport ? main_viewport->Pos
@@ -1388,31 +1438,49 @@ class RtcConsoleApp {
       const ImVec2 framebuffer_scale =
           main_viewport ? main_viewport->FramebufferScale
                         : io.DisplayFramebufferScale;
-      stereo_gpu_renderer_.AddInterleavedImage(
+      stereo_gpu_renderer_.AddStereoImage(
           draw_list, tex_it->second.texture, static_cast<int>(frame.width),
           static_cast<int>(frame.height), image_min, image_max,
           ui_window_->framebuffer_width(), ui_window_->framebuffer_height(),
-          display_pos, framebuffer_scale, stereo_test_pattern_);
+          display_pos, framebuffer_scale, stereo_test_pattern_,
+          render_lr_pixel_interleave_, rectify ? &calibration_ : nullptr, view);
     } else {
       draw_list->AddImage((ImTextureID)(intptr_t)tex_it->second.texture,
                           image_min, image_max, ImVec2(0, 0), ImVec2(1, 1));
     }
     if (stereo_test_pattern_ == rtc_console::StereoTestPattern::kNormal) {
       DrawVisionDetectionOverlay(frame, image_min, image_max, draw_list,
-                                 tex_it->second.uploaded_with_lr_interleave);
+                                 tex_it->second.uploaded_with_lr_interleave,
+                                 rectify ? &view : nullptr);
     }
     draw_list->PopClipRect();
-    draw_list->AddRect(box_min, box_max,
-                       hovered || fullscreen_mode
-                           ? IM_COL32(90, 145, 230, 255)
-                           : IM_COL32(80, 80, 80, 255));
+    if (!rectify || !fullscreen_mode) {
+      draw_list->AddRect(box_min, box_max,
+                         hovered || fullscreen_mode
+                             ? IM_COL32(90, 145, 230, 255)
+                             : IM_COL32(80, 80, 80, 255));
+    }
+    if (rectify && !fullscreen_mode && !hovered) {
+      return;
+    }
 
     std::ostringstream title;
     title << "sid=" << frame.remote_sessionid << "  " << frame.source_id << "  "
           << frame.width << "x" << frame.height;
+    if (fullscreen_mode && rectify) {
+      char loss[96];
+      std::snprintf(loss, sizeof(loss),
+                    "   Source cropped: %.2f%%  (L %.2f%% / R %.2f%%)",
+                    view.average_loss(), view.loss[0], view.loss[1]);
+      title << loss;
+    }
     const std::string title_text = title.str();
     const float overlay_height = ImGui::GetTextLineHeight() + kVideoOverlayPadding * 2.0f;
-    const ImVec2 overlay_max(box_max.x, box_min.y + overlay_height);
+    const float title_width = ImGui::CalcTextSize(title_text.c_str()).x +
+                              kVideoOverlayPadding * 2.0f;
+    const ImVec2 overlay_max(rectify ? std::min(box_max.x, box_min.x + title_width)
+                                     : box_max.x,
+                             box_min.y + overlay_height);
     draw_list->AddRectFilled(box_min, overlay_max, IM_COL32(0, 0, 0, 170));
     draw_list->PushClipRect(box_min, overlay_max, true);
     draw_list->AddText(
@@ -1420,7 +1488,7 @@ class RtcConsoleApp {
         IM_COL32(235, 235, 235, 255), title_text.c_str());
     draw_list->PopClipRect();
 
-    if (fullscreen_mode || hovered) {
+    if (!rectify && (fullscreen_mode || hovered)) {
       const char* hint_text = fullscreen_mode
                                   ? "Double-click or press Esc to exit full screen"
                                   : "Double-click to view full screen";
@@ -1726,7 +1794,8 @@ class RtcConsoleApp {
                                   const ImVec2& image_min,
                                   const ImVec2& image_max,
                                   ImDrawList* draw_list,
-                                  bool interleaved_overlay) {
+                                  bool interleaved_overlay,
+                                  const rtc_console::RectifiedView* view) {
     if (!draw_list) {
       return;
     }
@@ -1772,7 +1841,7 @@ class RtcConsoleApp {
                       static_cast<double>(detection.confidence) / 10.0);
       }
 
-      if (interleaved_overlay) {
+      if (interleaved_overlay || view) {
         for (int eye = 0; eye < 2; ++eye) {
           const bool left_eye = eye == 0;
           NormalizedRect eye_rect;
@@ -1781,6 +1850,32 @@ class RtcConsoleApp {
             continue;
           }
 
+          if (view) {
+            // 鱼眼校正会把矩形边缘变成曲线，沿四条边取样求包围框。
+            const auto& camera = calibration_.eye(eye);
+            NormalizedRect bounds{1, 1, 0, 0};
+            for (int i = 0; i <= 16; ++i) {
+              const double t = i / 16.0;
+              const double x = eye_rect.left + (eye_rect.right - eye_rect.left) * t;
+              const double y = eye_rect.top + (eye_rect.bottom - eye_rect.top) * t;
+              for (const auto p : {camera.ToRectified({x, eye_rect.top}),
+                                   camera.ToRectified({x, eye_rect.bottom}),
+                                   camera.ToRectified({eye_rect.left, y}),
+                                   camera.ToRectified({eye_rect.right, y})}) {
+                const float u = static_cast<float>((p.x - view->left) / view->width);
+                const float v = static_cast<float>((p.y - view->top) / view->height);
+                bounds.left = std::min(bounds.left, u);
+                bounds.right = std::max(bounds.right, u);
+                bounds.top = std::min(bounds.top, v);
+                bounds.bottom = std::max(bounds.bottom, v);
+              }
+            }
+            eye_rect = bounds;
+            if (!interleaved_overlay) {
+              eye_rect.left = (eye + eye_rect.left) * 0.5f;
+              eye_rect.right = (eye + eye_rect.right) * 0.5f;
+            }
+          }
           ImVec2 rect_min;
           ImVec2 rect_max;
           if (!NormalizedRectInImage(eye_rect, image_min, image_max, &rect_min,
@@ -1788,6 +1883,12 @@ class RtcConsoleApp {
             continue;
           }
 
+          if (!interleaved_overlay) {
+            draw_list->AddRect(rect_min, rect_max, box_color, 0.0f, 0, 2.0f);
+            DrawDetectionLabel(draw_list, image_min, image_max, rect_min, box_color,
+                               label_bg, label, false, 0);
+            continue;
+          }
           const int column_phase = left_eye ? 0 : 1;
           DrawInterleavedRect(draw_list, rect_min, rect_max, image_min,
                               image_max, column_phase, box_color);
@@ -1852,6 +1953,7 @@ class RtcConsoleApp {
 
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0.0f, 0.0f));
     ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 0.0f);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
     if (ImGui::Begin("##VideoFullscreenOverlay", nullptr, window_flags)) {
       DrawVideoFrameBox(*frame, ImGui::GetContentRegionAvail(), true);
 
@@ -1871,7 +1973,7 @@ class RtcConsoleApp {
       draw_list->AddText(top_right, IM_COL32(235, 235, 235, 255), exit_text);
     }
     ImGui::End();
-    ImGui::PopStyleVar(2);
+    ImGui::PopStyleVar(3);
   }
 
   void OpenFullscreenVideo(const std::string& stream_key) {
@@ -1989,10 +2091,11 @@ class RtcConsoleApp {
     }
 
     glBindTexture(GL_TEXTURE_2D, texture_view.texture);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER,
-                    uploaded_with_lr_interleave ? GL_NEAREST : GL_LINEAR);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER,
-                    uploaded_with_lr_interleave ? GL_NEAREST : GL_LINEAR);
+    // CPU 交错后的相邻列来自不同眼，禁止在它们之间插值。
+    const int filter =
+        uploaded_with_lr_interleave && !gpu_stereo ? GL_NEAREST : GL_LINEAR;
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filter);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filter);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
     glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
@@ -2628,6 +2731,11 @@ class RtcConsoleApp {
   std::map<std::string, std::shared_ptr<VideoFrameView>> remote_video_frames_by_source_;
   std::map<std::string, VideoTextureView> video_textures_;
   rtc_console::StereoGpuRenderer stereo_gpu_renderer_;
+  std::string calibration_path_;
+  rtc_console::FisheyeRectification calibration_;
+  bool rectify_ = true;
+  double fullscreen_aspect_ = 0;
+  rtc_console::RectifiedView fullscreen_view_;
   std::mutex vision_detection_mutex_;
   std::map<std::string, VisionDetectionOverlayView> vision_detections_by_source_;
   std::map<uint32_t, std::string> vision_class_labels_by_id_;
