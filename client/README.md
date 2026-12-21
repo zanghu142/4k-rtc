@@ -5,7 +5,7 @@
 ## apps
 
 - `rtc_console/`：支持桌面交互和无渲染运行的 RTC 操作端。
-- `rtc_edge/`：机器狗边缘端主程序，编排摄像头、视觉检测和 ROS 控制链路。
+- `rtc_edge/`：边缘端主程序，编排摄像头采集、视频推流和视觉检测。
 
 应用目录只负责参数解析、依赖组装和生命周期管理。需要被多个应用复用的实现必须放入 `modules/`。
 
@@ -64,7 +64,7 @@ xmake b rtc_edge
 xmake r rtc_edge
 ```
 
-使用 `--config` 指定其他配置文件；RTC、摄像头、视觉和机器狗控制运行参数均从该文件的 `edge` 配置段读取：
+使用 `--config` 指定其他配置文件；RTC、摄像头和视觉运行参数均从该文件的 `edge` 配置段读取：
 
 ```sh
 xmake r rtc_edge --config /path/to/rtc.cfg
@@ -85,7 +85,6 @@ xmake r rtc_edge --config /path/to/rtc.cfg
 
 ## protocols
 
-- `vehicle/`：机器狗运动、姿态动作、事务回执和状态反馈协议，保留兼容命名。
 - `vision/`：视觉能力、类别表、检测帧和 YOLO 远程开关协议。
 
 协议 schema、nanopb 生成代码和 C++ codec 由客户端应用共享，不归属于某个具体可执行程序。详细约束与生成方式见 `protocols/README.md`。
@@ -97,8 +96,6 @@ xmake r rtc_edge --config /path/to/rtc.cfg
 - `runtime/`：客户端进程生命周期、配置路径解析和可复用 RTC 会话。
 - `edge/`：边缘端的单相机、双目和环视推流编排。
 - `vision/`：检测发送、双目融合、YOLO 消费与推理适配。
-- `vehicle/`：机器狗控制接收、序号与看门狗校验，保留原模块和接口名称。
-- `dog/`：通过 rosbridge 转发速度、站立和趴下指令，并处理姿态动作执行结果。
 
 模块公共头文件统一放在 `include/<命名空间>/`。跨模块包含必须使用完整前缀，例如：
 
@@ -108,8 +105,6 @@ xmake r rtc_edge --config /path/to/rtc.cfg
 #include "rtc_camera/dual/async_image_source.h"
 #include "rtc_edge/dual_camera_streaming_module.h"
 #include "rtc_vision/vision_detection_sender.h"
-#include "rtc_vehicle/vehicle_control_module.h"
-#include "rtc_dog/dog_command_forwarder.h"
 ```
 
 `src/internal/` 仅供所属模块内部使用，不应加入其他模块的公共 include 路径。

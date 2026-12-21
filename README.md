@@ -1,9 +1,9 @@
-# dog-rtc
+# 4k-rtc
 
-基于 WebRTC 的机器狗远程操控与实时视频系统，支持 ROS、手柄控制和 YOLO 视觉检测。
+基于 WebRTC 的实时视频系统，支持 4K 双目采集、立体显示和 YOLO 视觉检测。
 
 ### 简介
-dog-rtc 基于 rtc-framework 和 [Google WebRTC](https://webrtc.org/) 开发，连接桌面操作端、Linux/Jetson 边缘端和机器狗 ROS 节点，主要由以下部分组成：
+4k-rtc 基于 rtc-framework 和 [Google WebRTC](https://webrtc.org/) 开发，连接桌面操作端和 Linux/Jetson 边缘端。
 * signaling-server是WebRTC建立P2P连接的信令服务器，以及管理房间的业务服务器
 * vtsrtc是基于WebRTC封装的实时音视频通信库，包括：
    - 视频设备查询
@@ -11,32 +11,24 @@ dog-rtc 基于 rtc-framework 和 [Google WebRTC](https://webrtc.org/) 开发，�
    - 房间管理
    - 实时音视频通信
    - 实时数据通信
-* rtc_console 是使用 vtsrtc + Dear ImGui 开发的操作端，支持键盘和手柄操控、双目视频预览、2D 显示切换和远程 YOLO 开关
-* rtc_edge 是运行在 Linux/Jetson 上的边缘端主程序，编排摄像头采集、视频推流、视觉检测和机器狗控制
-* rtc_dog::DogCommandForwarder 将运动和姿态指令通过 WebSocket/rosbridge 转发到机器狗
+* rtc_console 是使用 vtsrtc + Dear ImGui 开发的操作端，支持双目视频预览、2D 显示切换和远程 YOLO 开关
+* rtc_edge 是运行在 Linux/Jetson 上的边缘端主程序，编排摄像头采集、视频推流和视觉检测
 
-### 机器狗控制
+### 视频和视觉数据流
 
 ```text
-键盘 / 手柄 -> rtc_console -> WebRTC DataChannel
-                              -> rtc_edge -> rosbridge -> 机器狗 ROS 节点
+rtc_console -> vision.yolo_control.v1 -> rtc_edge
 摄像头 -> rtc_edge -> WebRTC 视频 -> rtc_console
 YOLO 检测 -> RTC 检测元数据 -> 操作端叠加显示
 ```
-
-支持前进、后退、转向、停车、左右横移、站立和趴下。速度指令发布到 `/alphadog_node/set_velocity`；站立和趴下通过 `/agent_skill/do_dog_behavior/execute/goal` 下发，并订阅对应的 `result` 确认执行结果。目标机器狗需要提供兼容的 ROS 接口。
-
-控制实现保留 `vehicle.*.v1` 通道、`VehicleControlInterface` 和相关目录名称，以兼容现有客户端。步态和关节控制由机器狗端负责；RTC 发送成功只表示本地入队，设备执行结果需通过回执确认。
 
 ### 工程结构
 
 ```text
 client/
   apps/                 可执行程序入口与应用专属代码
-  modules/              运行时、边缘端、摄像头、视觉和机器狗控制模块
-    dog/                机器狗 ROS 指令转发与动作结果处理
+  modules/              运行时、边缘端、摄像头和视觉模块
   protocols/
-    vehicle/            机器狗运动、动作回执和状态协议（保留兼容命名）
     vision/             视觉检测协议、生成代码和 codec
 signaling-server/       HTTP 房间管理和 WebSocket 信令服务
 vtsrtc/                 RTC 动态库及稳定 C ABI
@@ -87,8 +79,8 @@ sudo apt-get install libasio-dev
 #### 克隆仓库并下载依赖
 ```
 # 克隆仓库
-git clone https://github.com/zanghu142/dog-rtc.git
-cd dog-rtc
+git clone https://github.com/zanghu142/4k-rtc.git
+cd 4k-rtc
 ```
 
 > 不再需要 `git submodule update --init`，Simple-Web-Server 和 Simple-WebSocket-Server 已转为普通文件直接包含在仓库中。
@@ -157,23 +149,7 @@ Generate compile_commands.json
 根据信令服务器的 IP 地址修改 `config/rtc.cfg` 中的 `api_server` 和
 `signaling_server` 字段。构建客户端目标时，该配置文件会复制到可执行程序目录。
 
-当前示例配置使用 `test` 房间，操作端自动开房，机器狗控制开启，YOLO 初始关闭。运行前按实际网络修改 `edge.dog_control.rosbridge_url`，并确认操作端和边缘端房间一致。
-
-```json
-{
-  "edge": {
-    "dog_control": {
-      "enabled": true,
-      "rosbridge_url": "ws://10.10.10.10:9090",
-      "reconnect_interval_ms": 3000,
-      "max_forward_speed": 1.0,
-      "max_angular_speed": 1.0
-    }
-  }
-}
-```
-
-以上为配置片段，应合入完整的 `rtc.cfg`。速度上限单位分别为 m/s 和 rad/s；rosbridge 主机地址需要使用数值 IP。
+当前示例配置使用 `test` 房间，操作端自动开房，YOLO 初始关闭。请确认操作端和边缘端房间一致。
 
 ```sh
 # 操作端
@@ -185,8 +161,6 @@ xmake b rtc_edge
 xmake r rtc_edge
 ```
 
-手柄方向键上下控制前后运动，左右控制横移，右摇杆横轴控制转向；北侧按钮站立，南侧按钮趴下，西侧按钮切换 YOLO，东侧按钮切换 2D 显示，任一肩键制动，左右扳机分别降低和提高速度档位。实际按钮标识以 SDL 映射为准。`F11` 可切换操作端窗口全屏。
-
-运动接收看门狗默认 300 ms，超时发送零速度。机器狗模式下，可恢复故障停车后只接受更新序号的运动指令；协议错误、队列溢出和 RTC 断链等仍触发安全停车。本地制动和硬件急停始终具有最高优先级。
+操作端自动选择首个 YOLO 通道就绪的会话，也可以在 `YOLO TARGET` 中切换设备。按 `L` 或手柄西侧按钮切换 YOLO，按 `K` 或手柄东侧按钮切换 2D 显示，按 `F11` 切换全屏。
 
 详细说明见 [客户端说明](client/README.md)、[边缘端说明](client/apps/rtc_edge/README.md)、[协议说明](client/protocols/README.md) 和 [开机自启动](docs/rtc_startup_service.md)。

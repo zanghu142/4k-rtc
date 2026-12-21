@@ -1,12 +1,10 @@
 #include "edge_options.h"
 
 #include "rtc_runtime/process_runtime.h"
-#include "rtc_vehicle_protocol/vehicle_control_protocol.h"
 
 #include <stdint.h>
 
 #include <chrono>
-#include <cmath>
 #include <cstdlib>
 #include <fstream>
 #include <iostream>
@@ -162,29 +160,6 @@ int ReadInteger(const nlohmann::json& object,
   return static_cast<int>(parsed);
 }
 
-float ReadPositiveFloat(const nlohmann::json& object,
-                        const char* key,
-                        const std::string& object_path) {
-  const std::string path = MakeConfigPath(object_path, key);
-  if (!object.contains(key)) {
-    throw std::runtime_error(std::string("Missing config field: ") + path);
-  }
-
-  const nlohmann::json& value = object.at(key);
-  if (!value.is_number()) {
-    throw std::runtime_error(std::string("Config field must be a number: ") +
-                             path);
-  }
-
-  const double parsed = value.get<double>();
-  if (!std::isfinite(parsed) || parsed <= 0.0 ||
-      parsed > std::numeric_limits<float>::max()) {
-    throw std::runtime_error(std::string("Config field is out of range: ") +
-                             path);
-  }
-  return static_cast<float>(parsed);
-}
-
 nlohmann::json ReadConfigFile(const std::string& config_path) {
   std::ifstream input(config_path);
   if (!input.is_open()) {
@@ -261,8 +236,6 @@ EdgeOptions LoadEdgeOptions(const std::string& config_path) {
   const nlohmann::json& surround_camera =
       ReadObject(edge, "surround_camera", "edge");
   const nlohmann::json& yolo = ReadObject(edge, "yolo", "edge");
-  const nlohmann::json& control =
-      ReadObject(edge, "vehicle_control", "edge");
 
   EdgeOptions options;
   options.log_path = ReadString(root, "log_path", "");
@@ -350,39 +323,6 @@ EdgeOptions LoadEdgeOptions(const std::string& config_path) {
       ReadInteger(yolo, "max_fps", "edge.yolo", 0, 240));
   options.camera.yolo_processing_downscale = static_cast<size_t>(ReadInteger(
       yolo, "processing_downscale", "edge.yolo", 1, 8));
-
-  const int watchdog_ms = ReadInteger(
-      control, "watchdog_ms", "edge.vehicle_control", 1,
-      static_cast<int>(vts_rtc::vehicle::kDefaultDriveWatchdogMs));
-  options.control.watchdog_ms = static_cast<uint32_t>(watchdog_ms);
-  const int state_interval_ms = ReadInteger(
-      control, "state_interval_ms", "edge.vehicle_control", 1,
-      std::numeric_limits<int>::max());
-  options.control.state_interval_ms =
-      static_cast<uint32_t>(state_interval_ms);
-  const int max_pending_events = ReadInteger(
-      control, "max_pending_events", "edge.vehicle_control", 1,
-      std::numeric_limits<int>::max());
-  options.control.max_pending_events =
-      static_cast<size_t>(max_pending_events);
-
-  // dog_control 为可选配置段，不存在时保持默认禁用。
-  if (edge.contains("dog_control")) {
-    const nlohmann::json& dog =
-        ReadObject(edge, "dog_control", "edge");
-    options.dog_control.enabled =
-        ReadBoolean(dog, "enabled", "edge.dog_control");
-    if (options.dog_control.enabled) {
-      options.dog_control.rosbridge_url =
-          ReadString(dog, "rosbridge_url", "edge.dog_control");
-      options.dog_control.reconnect_interval_ms = ReadInteger(
-          dog, "reconnect_interval_ms", "edge.dog_control", 100, 60000);
-      options.dog_control.max_forward_speed = ReadPositiveFloat(
-          dog, "max_forward_speed", "edge.dog_control");
-      options.dog_control.max_angular_speed = ReadPositiveFloat(
-          dog, "max_angular_speed", "edge.dog_control");
-    }
-  }
 
   return options;
 }

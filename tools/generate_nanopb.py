@@ -11,11 +11,6 @@ from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 PROTOCOLS = {
-    "vehicle": (
-        PROJECT_ROOT / "client" / "protocols" / "vehicle" / "schema",
-        PROJECT_ROOT / "client" / "protocols" / "vehicle" / "generated",
-        "rtc_vehicle.proto",
-    ),
     "vision": (
         PROJECT_ROOT / "client" / "protocols" / "vision" / "schema",
         PROJECT_ROOT / "client" / "protocols" / "vision" / "generated",
@@ -128,7 +123,7 @@ def parse_args():
     parser = argparse.ArgumentParser(description="生成或校验仓库 nanopb C 文件")
     parser.add_argument(
         "--protocol",
-        choices=("all", "vehicle", "vision"),
+        choices=("all", "vision"),
         default="all",
         help="选择要处理的协议，默认为 all",
     )

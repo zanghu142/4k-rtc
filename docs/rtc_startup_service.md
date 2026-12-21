@@ -1,14 +1,14 @@
-## 机器狗边缘端自启动服务
+## 边缘端自启动服务
 
-本文说明如何使用 systemd 启动 `rtc_edge`，以及如何启动、关闭、查看状态和排查问题。RTC 房间、机器狗 rosbridge 地址和视觉开关等运行参数从 `rtc.cfg` 的 `edge` 配置段读取。
+本文说明如何使用 systemd 启动 `rtc_edge`，以及如何启动、关闭、查看状态和排查问题。RTC 房间、摄像头参数和视觉开关等运行参数从 `rtc.cfg` 的 `edge` 配置段读取。
 
 ### 一键安装
 
-先完成边缘端构建并配置 `config/rtc.cfg`。在机器狗边缘设备上执行以下命令，按实际用户和路径替换参数：
+先完成边缘端构建并配置 `config/rtc.cfg`。在边缘设备上执行以下命令，按实际用户和路径替换参数：
 
 ```bash
 sudo env RTC_RUN_USER=nvidia \
-  RTC_PROJECT_DIR=/home/nvidia/workspace/dog-rtc \
+  RTC_PROJECT_DIR=/home/nvidia/workspace/4k-rtc \
   RTC_XMAKE_BIN=/home/nvidia/.local/bin/xmake \
   bash scripts/enable_rtc_startup.sh
 ```
@@ -35,7 +35,7 @@ systemd
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/home/nvidia/.local/bin
 export HOME=/home/nvidia
 
-cd /home/nvidia/workspace/dog-rtc
+cd /home/nvidia/workspace/4k-rtc
 
 echo "PATH=$PATH" >> /tmp/rtc.log
 echo "whoami=$(whoami)" >> /tmp/rtc.log
@@ -49,7 +49,7 @@ exec /home/nvidia/.local/bin/xmake r rtc_edge >> /tmp/rtc.log 2>&1
 chmod +x /home/nvidia/startup.sh
 ```
 
-如果需要修改房间名或机器狗连接地址，更新运行配置中的 `edge.rtc.room` 和 `edge.dog_control.rosbridge_url`；源码配置修改后重新构建，让配置复制到运行目录。也可以在启动命令中用 `--config` 指定独立的完整配置文件。
+如需修改房间名，请更新 `edge.rtc.room`。修改源码配置后重新构建，将配置复制到运行目录。也可以在启动命令中用 `--config` 指定独立的完整配置文件。
 
 ### 2. 编写 systemd 服务
 
@@ -64,7 +64,7 @@ Wants=network-online.target
 [Service]
 Type=simple
 User=nvidia
-WorkingDirectory=/home/nvidia/workspace/dog-rtc
+WorkingDirectory=/home/nvidia/workspace/4k-rtc
 
 ExecStart=/bin/bash /home/nvidia/startup.sh
 

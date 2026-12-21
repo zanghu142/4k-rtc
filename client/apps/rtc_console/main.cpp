@@ -2,11 +2,9 @@
 #include "rtc_console_options.h"
 #include "stereo_display_geometry.h"
 #include "stereo_gpu_renderer.h"
-#include "rtc_vehicle_protocol/vehicle_control_protocol.h"
 #include "rtc_vision/vision_detection_codec.h"
 #include "rtc_vision/yolo_control_protocol.h"
-#include "vehicle_control_sender.h"
-#include "vehicle_state_log_limiter.h"
+#include "yolo_targets.h"
 
 #include <imgui.h>
 #include <backends/imgui_impl_opengl3.h>
@@ -55,12 +53,7 @@ constexpr const char* kExternalAudioSource = "external_audio";
 constexpr const char* kExternalVideoSource = "merged_image";
 constexpr int kAutoOpenRetryMs = 3000;
 constexpr int kNoRenderStatusIntervalMs = 5000;
-constexpr uint64_t kVehicleDriveIntervalMs = 20;
 constexpr uint64_t kYoloStatusRetryMs = 1000;
-constexpr float kVehicleThrottleStep = 0.05f;
-constexpr float kGamepadAxisDeadzone = 0.25f;
-constexpr float kGamepadTriggerThreshold = 0.45f;
-constexpr uint64_t kGamepadThrottleRepeatMs = 160;
 constexpr int kMainWindowWidth = 1060;
 constexpr int kMainWindowHeight = 910;
 constexpr float kPanelLeft = 16.0f;
@@ -122,12 +115,6 @@ struct VisionDetectionOverlayView {
 struct VisionOverlaySnapshot {
   VisionDetectionOverlayView overlay;
   std::map<uint32_t, std::string> class_labels_by_id;
-};
-
-struct EdgeFeedbackView {
-  uint64_t envelope_seq = 0;
-  vts_rtc::vehicle::VehicleState state;
-  std::chrono::steady_clock::time_point updated_at;
 };
 
 struct NormalizedRect {
@@ -304,80 +291,6 @@ const char* P2PStateText(RtcP2PState state) {
       return "Closed";
     default:
       return "Unknown";
-  }
-}
-
-const char* VehicleGearText(vts_rtc::vehicle::VehicleGear gear) {
-  switch (gear) {
-    case vts_rtc::vehicle::VehicleGear::Neutral:
-      return "Neutral";
-    case vts_rtc::vehicle::VehicleGear::Forward:
-      return "Forward";
-    case vts_rtc::vehicle::VehicleGear::Reverse:
-      return "Reverse";
-    default:
-      return "Unknown";
-  }
-}
-
-const char* DriveDirectionText(vts_rtc::vehicle::DriveDirection direction) {
-  switch (direction) {
-    case vts_rtc::vehicle::DriveDirection::Stop:
-      return "Stop";
-    case vts_rtc::vehicle::DriveDirection::Forward:
-      return "Forward";
-    case vts_rtc::vehicle::DriveDirection::Reverse:
-      return "Reverse";
-    default:
-      return "Unknown";
-  }
-}
-
-const char* SteeringDirectionText(
-    vts_rtc::vehicle::SteeringDirection direction) {
-  switch (direction) {
-    case vts_rtc::vehicle::SteeringDirection::Center:
-      return "Center";
-    case vts_rtc::vehicle::SteeringDirection::Left:
-      return "Left";
-    case vts_rtc::vehicle::SteeringDirection::Right:
-      return "Right";
-    default:
-      return "Unknown";
-  }
-}
-
-const char* DogActionText(vts_rtc::vehicle::DogActionType action) {
-  switch (action) {
-    case vts_rtc::vehicle::DogActionType::LateralLeft:
-      return "lateral_left";
-    case vts_rtc::vehicle::DogActionType::LateralRight:
-      return "lateral_right";
-    case vts_rtc::vehicle::DogActionType::LateralStop:
-      return "lateral_stop";
-    case vts_rtc::vehicle::DogActionType::Stand:
-      return "stand";
-    case vts_rtc::vehicle::DogActionType::LieDown:
-      return "lie_down";
-    case vts_rtc::vehicle::DogActionType::Unknown:
-    default:
-      return "Unknown";
-  }
-}
-
-const char* VehicleErrorCodeText(
-    vts_rtc::vehicle::VehicleErrorCode error_code) {
-  switch (error_code) {
-    case vts_rtc::vehicle::VehicleErrorCode::None:
-      return "none";
-    case vts_rtc::vehicle::VehicleErrorCode::InvalidArgument:
-      return "invalid_argument";
-    case vts_rtc::vehicle::VehicleErrorCode::InvalidState:
-      return "invalid_state";
-    case vts_rtc::vehicle::VehicleErrorCode::Internal:
-      return "internal";
-    default:
-      return "unknown";
   }
 }
 
@@ -859,7 +772,6 @@ class RtcConsoleApp {
       ImGui::NewFrame();
 
       DrawUi();
-      TickVehicleControl(SteadyTimeMs());
 
       ImGui::Render();
       glViewport(0, 0, window.framebuffer_width(),
@@ -985,36 +897,6 @@ class RtcConsoleApp {
     }
     AppendLog("RtcAddDataChannel(vision.yolo_control.v1) success");
 
-    const RtcErrorCode vehicle_control_dc_code = RtcAddDataChannel(
-        vts_rtc::vehicle::kVehicleControlChannelLabel, RtcPriorityType::High,
-        false, 0);
-    if (vehicle_control_dc_code != RtcErrorCode::OK) {
-      AppendLogWithCode("RtcAddDataChannel(vehicle.control.v1)",
-                        vehicle_control_dc_code);
-      return false;
-    }
-    AppendLog("RtcAddDataChannel(vehicle.control.v1) success");
-
-    const RtcErrorCode vehicle_event_dc_code = RtcAddDataChannel(
-        vts_rtc::vehicle::kVehicleEventChannelLabel, RtcPriorityType::High,
-        true, -1);
-    if (vehicle_event_dc_code != RtcErrorCode::OK) {
-      AppendLogWithCode("RtcAddDataChannel(vehicle.event.v1)",
-                        vehicle_event_dc_code);
-      return false;
-    }
-    AppendLog("RtcAddDataChannel(vehicle.event.v1) success");
-
-    const RtcErrorCode vehicle_state_dc_code = RtcAddDataChannel(
-        vts_rtc::vehicle::kVehicleStateChannelLabel, RtcPriorityType::Medium,
-        false, 0);
-    if (vehicle_state_dc_code != RtcErrorCode::OK) {
-      AppendLogWithCode("RtcAddDataChannel(vehicle.state.v1)",
-                        vehicle_state_dc_code);
-      return false;
-    }
-    AppendLog("RtcAddDataChannel(vehicle.state.v1) success");
-
     rtc_inited_ = true;
     if (!options_.no_render) {
       LoadVideoSourceList();
@@ -1101,10 +983,9 @@ class RtcConsoleApp {
         ImGui::IsKeyPressed(ImGuiKey_F11)) {
       ToggleWindowFullscreen();
     }
-    UpdateVehicleInputFromKeyboard();
-    UpdateVehicleInputFromGamepad();
+    UpdateVisionInputFromKeyboard();
+    UpdateVisionInputFromGamepad();
     MaybeQueryYoloStatus(SteadyTimeMs());
-    MergeVehicleInputs();
     DrawControlPanel();
     DrawVideoPanel();
     if (show_netstats_) {
@@ -1157,8 +1038,6 @@ class RtcConsoleApp {
       ImGui::Text("Remote Frames   video=%llu   audio=%llu",
                   static_cast<unsigned long long>(remote_video_frames_.load()),
                   static_cast<unsigned long long>(remote_audio_frames_.load()));
-      ImGui::SameLine();
-      DrawVehicleControlTargetSelector();
 
       ImGui::TableSetColumnIndex(1);
       const float toggle_w = 116.0f;
@@ -1195,7 +1074,7 @@ class RtcConsoleApp {
                           ImVec2(-FLT_MIN, body_height))) {
       ImGui::TableSetupColumn("Controls", ImGuiTableColumnFlags_WidthStretch,
                               1.0f);
-      ImGui::TableSetupColumn("Feedback", ImGuiTableColumnFlags_WidthStretch,
+      ImGui::TableSetupColumn("Vision", ImGuiTableColumnFlags_WidthStretch,
                               1.0f);
       ImGui::TableNextRow();
 
@@ -1280,7 +1159,8 @@ class RtcConsoleApp {
           AppendLogWithCode("RtcLeaveRoom", code);
           if (code == RtcErrorCode::OK) {
             ResetSessionStateOnUi();
-            ResetVehicleControlOnUi(true);
+            yolo_targets_.Clear();
+            ResetYoloStatus();
           }
         }
       }
@@ -1290,10 +1170,8 @@ class RtcConsoleApp {
       ImGui::TableSetColumnIndex(1);
       ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(10, 8));
       ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(6, 6));
-      if (ImGui::BeginChild("EdgeFeedbackCard", ImVec2(0, 0), true,
-                            ImGuiWindowFlags_NoScrollbar |
-                                ImGuiWindowFlags_NoScrollWithMouse)) {
-        DrawEdgeFeedbackPanel();
+      if (ImGui::BeginChild("VisionCard", ImVec2(0, 0), true)) {
+        DrawVisionControls();
       }
       ImGui::EndChild();
       ImGui::PopStyleVar(2);
@@ -1304,28 +1182,20 @@ class RtcConsoleApp {
     ImGui::End();
   }
 
-  void DrawVehicleControlTargetSelector() {
-    const std::vector<uint32_t> targets =
-        vehicle_control_targets_.AvailableTargets();
-    const uint32_t selected =
-        vehicle_control_targets_.selected_target();
+  void DrawVisionControls() {
+    const auto targets = yolo_targets_.AvailableTargets();
+    const RtcSessionId selected = yolo_targets_.selected_target();
     const std::string preview =
-        selected == 0 ? "Select vehicle target"
+        selected == 0 ? "Select edge session"
                       : std::string("session ") + std::to_string(selected);
 
-    ImGui::TextDisabled("Vehicle target");
-    ImGui::SameLine();
-    ImGui::SetNextItemWidth(220.0f);
-    const bool control_input_active =
-        vehicle_control_enabled_ || gamepad_dog_actions_.lateral_active();
-    if (control_input_active) {
-      ImGui::BeginDisabled();
-    }
-    if (ImGui::BeginCombo("##vehicle_target_combo", preview.c_str())) {
+    ImGui::TextDisabled("YOLO TARGET");
+    ImGui::SetNextItemWidth(-1.0f);
+    if (ImGui::BeginCombo("##yolo_target_combo", preview.c_str())) {
       const bool none_selected = selected == 0;
       if (ImGui::Selectable("(none)", none_selected)) {
-        vehicle_control_targets_.SelectTarget(0);
-        AppendLog("Vehicle control target cleared");
+        yolo_targets_.SelectTarget(0);
+        ResetYoloStatus();
       }
       if (none_selected) {
         ImGui::SetItemDefaultFocus();
@@ -1336,9 +1206,8 @@ class RtcConsoleApp {
             std::string("session ") + std::to_string(target);
         const bool target_selected = selected == target;
         if (ImGui::Selectable(label.c_str(), target_selected) &&
-            vehicle_control_targets_.SelectTarget(target)) {
-          AppendLog(std::string("Vehicle control target selected: ") +
-                    std::to_string(target));
+            !target_selected && yolo_targets_.SelectTarget(target)) {
+          ResetYoloStatus();
         }
         if (target_selected) {
           ImGui::SetItemDefaultFocus();
@@ -1346,169 +1215,21 @@ class RtcConsoleApp {
       }
       ImGui::EndCombo();
     }
-    if (control_input_active) {
-      ImGui::EndDisabled();
+    ImGui::BeginDisabled(selected == 0 || yolo_toggle_pending_);
+    if (ImGui::Button("Toggle YOLO (L)")) {
+      ToggleYolo();
+    }
+    ImGui::EndDisabled();
+    ImGui::Spacing();
+    ImGui::TextDisabled("DISPLAY");
+    if (ImGui::Button(render_2d_view_ ? "Switch to stereo (K)"
+                                    : "Switch to 2D (K)")) {
+      Toggle2DView();
     }
   }
 
-  void DrawEdgeFeedbackPanel() {
-    ImGui::TextDisabled("EDGE FEEDBACK");
-
-    const uint32_t selected_target =
-        vehicle_control_targets_.selected_target();
-    const bool target_ready =
-        vehicle_control_targets_.selected_target_ready();
-    EdgeFeedbackView feedback;
-    bool has_feedback = false;
-    if (selected_target != 0) {
-      std::lock_guard<std::mutex> lock(edge_feedback_mutex_);
-      const auto it = edge_feedback_by_session_.find(selected_target);
-      if (it != edge_feedback_by_session_.end()) {
-        feedback = it->second;
-        has_feedback = true;
-      }
-    }
-
-    if (ImGui::BeginTable("EdgeFeedbackTable", 2,
-                          ImGuiTableFlags_SizingStretchProp |
-                              ImGuiTableFlags_NoSavedSettings)) {
-      ImGui::TableSetupColumn("Field", ImGuiTableColumnFlags_WidthFixed,
-                              118.0f);
-      ImGui::TableSetupColumn("Value", ImGuiTableColumnFlags_WidthStretch,
-                              1.0f);
-
-      ImGui::TableNextRow();
-      ImGui::TableSetColumnIndex(0);
-      ImGui::TextDisabled("Session");
-      ImGui::TableSetColumnIndex(1);
-      if (selected_target == 0) {
-        ImGui::TextDisabled("Not selected");
-      } else {
-        ImGui::Text("%u", selected_target);
-      }
-
-      ImGui::TableNextRow();
-      ImGui::TableSetColumnIndex(0);
-      ImGui::TextDisabled("Link");
-      ImGui::TableSetColumnIndex(1);
-      if (target_ready) {
-        ImGui::TextColored(ImVec4(0.35f, 0.80f, 0.50f, 1.0f), "Ready");
-      } else {
-        ImGui::TextColored(ImVec4(0.95f, 0.65f, 0.25f, 1.0f), "Not ready");
-      }
-
-      ImGui::TableNextRow();
-      ImGui::TableSetColumnIndex(0);
-      ImGui::TextDisabled("Feedback seq");
-      ImGui::TableSetColumnIndex(1);
-      if (has_feedback) {
-        ImGui::Text("%llu",
-                    static_cast<unsigned long long>(feedback.envelope_seq));
-      } else {
-        ImGui::TextDisabled("Waiting");
-      }
-
-      ImGui::TableNextRow();
-      ImGui::TableSetColumnIndex(0);
-      ImGui::TextDisabled("Gear");
-      ImGui::TableSetColumnIndex(1);
-      ImGui::TextUnformatted(
-          has_feedback ? VehicleGearText(feedback.state.active_gear) : "-");
-
-      ImGui::TableNextRow();
-      ImGui::TableSetColumnIndex(0);
-      ImGui::TextDisabled("Last drive seq");
-      ImGui::TableSetColumnIndex(1);
-      if (has_feedback) {
-        ImGui::Text("%llu", static_cast<unsigned long long>(
-                                feedback.state.last_received_drive_seq));
-      } else {
-        ImGui::TextUnformatted("-");
-      }
-
-      ImGui::TableNextRow();
-      ImGui::TableSetColumnIndex(0);
-      ImGui::TextDisabled("Watchdog");
-      ImGui::TableSetColumnIndex(1);
-      if (!has_feedback) {
-        ImGui::TextUnformatted("-");
-      } else if (feedback.state.watchdog_stopped) {
-        ImGui::TextColored(ImVec4(0.95f, 0.35f, 0.35f, 1.0f), "Stopped");
-      } else {
-        ImGui::TextColored(ImVec4(0.35f, 0.80f, 0.50f, 1.0f), "Active");
-      }
-
-      ImGui::TableNextRow();
-      ImGui::TableSetColumnIndex(0);
-      ImGui::TextDisabled("Updated");
-      ImGui::TableSetColumnIndex(1);
-      if (has_feedback) {
-        const auto now = std::chrono::steady_clock::now();
-        const auto age = now >= feedback.updated_at
-                             ? now - feedback.updated_at
-                             : std::chrono::steady_clock::duration::zero();
-        const auto age_ms =
-            std::chrono::duration_cast<std::chrono::milliseconds>(age).count();
-        ImGui::Text("%lld ms ago", static_cast<long long>(age_ms));
-      } else {
-        ImGui::TextUnformatted("-");
-      }
-
-      ImGui::EndTable();
-    }
-  }
-
-  void ClearVehicleInput() {
-    vehicle_keyboard_input_ = rtc_console::VehicleControlInput();
-    vehicle_gamepad_input_ = rtc_console::VehicleControlInput();
-    vehicle_input_ = rtc_console::VehicleControlInput();
-    vehicle_keyboard_active_ = false;
-    vehicle_gamepad_active_ = false;
-  }
-
-  void SetVehicleEmergencyStop() {
-    vehicle_keyboard_input_ = rtc_console::VehicleControlInput();
-    vehicle_gamepad_input_ = rtc_console::VehicleControlInput();
-    vehicle_input_ = rtc_console::VehicleControlInput();
-    vehicle_input_.emergency_stop = true;
-    vehicle_keyboard_active_ = false;
-    vehicle_gamepad_active_ = false;
-  }
-
-  void AdjustVehicleThrottle(float delta) {
-    const float previous = vehicle_throttle_;
-    vehicle_throttle_ =
-        rtc_console::ClampVehicleThrottle(vehicle_throttle_ + delta);
-    if (vehicle_throttle_ != previous) {
-      std::ostringstream oss;
-      oss << "Vehicle speed set to " << vehicle_throttle_;
-      AppendLog(oss.str());
-    }
-  }
-
-  void UpdateVehicleInputFromKeyboard() {
-    const ImGuiIO& io = ImGui::GetIO();
-    if (io.WantTextInput) {
-      if (vehicle_keyboard_active_) {
-        SetVehicleEmergencyStop();
-        SendVehicleDriveCommand(true);
-        ClearVehicleInput();
-        vehicle_control_enabled_ = false;
-      }
-      return;
-    }
-
-    if (ImGui::IsKeyPressed(ImGuiKey_Equal, true)) {
-      AdjustVehicleThrottle(kVehicleThrottleStep);
-    }
-    if (ImGui::IsKeyPressed(ImGuiKey_Minus, true)) {
-      AdjustVehicleThrottle(-kVehicleThrottleStep);
-    }
-    if (ImGui::IsKeyPressed(ImGuiKey_X, false)) {
-      SetVehicleEmergencyStop();
-      SendVehicleDriveCommand(true);
-      ClearVehicleInput();
-      vehicle_control_enabled_ = false;
+  void UpdateVisionInputFromKeyboard() {
+    if (ImGui::GetIO().WantTextInput) {
       return;
     }
     if (ImGui::IsKeyPressed(ImGuiKey_L, false)) {
@@ -1517,45 +1238,6 @@ class RtcConsoleApp {
     if (ImGui::IsKeyPressed(ImGuiKey_K, false)) {
       Toggle2DView();
     }
-
-    const bool forward = ImGui::IsKeyDown(ImGuiKey_W);
-    const bool reverse = ImGui::IsKeyDown(ImGuiKey_S);
-    const bool left = ImGui::IsKeyDown(ImGuiKey_A);
-    const bool right = ImGui::IsKeyDown(ImGuiKey_D);
-    const bool emergency_stop = ImGui::IsKeyDown(ImGuiKey_Space);
-    const bool any_key =
-        forward || reverse || left || right || emergency_stop;
-    if (!any_key) {
-      if (vehicle_keyboard_active_) {
-        vehicle_keyboard_input_ = rtc_console::VehicleControlInput();
-        vehicle_keyboard_active_ = false;
-        MergeVehicleInputs();
-        SendVehicleDriveCommand(true);
-        vehicle_control_enabled_ = vehicle_gamepad_active_;
-      }
-      return;
-    }
-
-    vehicle_keyboard_input_.forward = forward;
-    vehicle_keyboard_input_.reverse = reverse;
-    vehicle_keyboard_input_.left = left;
-    vehicle_keyboard_input_.right = right;
-    vehicle_keyboard_input_.emergency_stop = emergency_stop;
-    vehicle_keyboard_active_ = true;
-    vehicle_control_enabled_ = true;
-  }
-
-  float NormalizeGamepadAxis(Sint16 value) const {
-    const float normalized =
-        value < 0 ? static_cast<float>(value) / 32768.0f
-                  : static_cast<float>(value) / 32767.0f;
-    return std::fabs(normalized) < kGamepadAxisDeadzone ? 0.0f : normalized;
-  }
-
-  float NormalizeGamepadTrigger(Sint16 value) const {
-    const float normalized =
-        value <= 0 ? 0.0f : static_cast<float>(value) / 32767.0f;
-    return normalized < kGamepadTriggerThreshold ? 0.0f : normalized;
   }
 
   void CloseGamepad() {
@@ -1596,60 +1278,17 @@ class RtcConsoleApp {
     return gamepad_ && SDL_GetGamepadButton(gamepad_, button);
   }
 
-  void UpdateVehicleInputFromGamepad() {
+  void UpdateVisionInputFromGamepad() {
     if (!EnsureGamepad()) {
       last_gamepad_x_down_ = false;
       last_gamepad_b_down_ = false;
-      const bool drive_was_active = vehicle_gamepad_active_;
-      const bool lateral_was_active = gamepad_dog_actions_.lateral_active();
-      const bool lateral_stopped = gamepad_dog_actions_.StopForDisconnect(
-          [this](vts_rtc::vehicle::DogActionType action, float speed,
-                 bool log_success) {
-            return SendVehicleDogAction(action, speed, log_success);
-          });
-      if (vehicle_gamepad_active_) {
-        vehicle_gamepad_input_ = rtc_console::VehicleControlInput();
-        vehicle_gamepad_active_ = false;
-        MergeVehicleInputs();
-        SendVehicleDriveCommand(true);
-        vehicle_control_enabled_ = vehicle_keyboard_active_;
-      }
-      if (drive_was_active ||
-          (lateral_was_active && lateral_stopped)) {
-        AppendLog("Gamepad disconnected; gamepad input cleared");
-      }
       return;
     }
 
-    const bool dpad_up =
-        IsGamepadButtonDown(SDL_GAMEPAD_BUTTON_DPAD_UP);
-    const bool dpad_down =
-        IsGamepadButtonDown(SDL_GAMEPAD_BUTTON_DPAD_DOWN);
-    const bool dpad_left =
-        IsGamepadButtonDown(SDL_GAMEPAD_BUTTON_DPAD_LEFT);
-    const bool dpad_right =
-        IsGamepadButtonDown(SDL_GAMEPAD_BUTTON_DPAD_RIGHT);
-    const bool stand =
-        IsGamepadButtonDown(SDL_GAMEPAD_BUTTON_NORTH);
-    const bool lie_down =
-        IsGamepadButtonDown(SDL_GAMEPAD_BUTTON_SOUTH);
     const bool yolo_toggle =
         IsGamepadButtonDown(SDL_GAMEPAD_BUTTON_WEST);
     const bool toggle_2d =
         IsGamepadButtonDown(SDL_GAMEPAD_BUTTON_EAST);
-    const bool brake =
-        IsGamepadButtonDown(SDL_GAMEPAD_BUTTON_LEFT_SHOULDER) ||
-        IsGamepadButtonDown(SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER);
-    const float rotation =
-        NormalizeGamepadAxis(SDL_GetGamepadAxis(gamepad_,
-                                                SDL_GAMEPAD_AXIS_RIGHTX));
-    const float speed_up =
-        NormalizeGamepadTrigger(SDL_GetGamepadAxis(gamepad_,
-                                                   SDL_GAMEPAD_AXIS_RIGHT_TRIGGER));
-    const float speed_down =
-        NormalizeGamepadTrigger(SDL_GetGamepadAxis(gamepad_,
-                                                   SDL_GAMEPAD_AXIS_LEFT_TRIGGER));
-    const uint64_t now_ms = SteadyTimeMs();
     if (yolo_toggle && !last_gamepad_x_down_) {
       ToggleYolo();
     }
@@ -1658,52 +1297,21 @@ class RtcConsoleApp {
       Toggle2DView();
     }
     last_gamepad_b_down_ = toggle_2d;
-    if (speed_up > 0.0f &&
-        now_ms - last_gamepad_throttle_change_ms_ >=
-            kGamepadThrottleRepeatMs) {
-      AdjustVehicleThrottle(kVehicleThrottleStep);
-      last_gamepad_throttle_change_ms_ = now_ms;
-    }
-    if (speed_down > 0.0f &&
-        now_ms - last_gamepad_throttle_change_ms_ >=
-            kGamepadThrottleRepeatMs) {
-      AdjustVehicleThrottle(-kVehicleThrottleStep);
-      last_gamepad_throttle_change_ms_ = now_ms;
-    }
+  }
 
-    const bool emergency_stop = brake || vehicle_keyboard_input_.emergency_stop;
-    gamepad_dog_actions_.Update(
-        dpad_left && !emergency_stop, dpad_right && !emergency_stop,
-        stand, lie_down, vehicle_throttle_, now_ms,
-        [this](vts_rtc::vehicle::DogActionType action, float speed,
-               bool log_success) {
-          return SendVehicleDogAction(action, speed, log_success);
-        });
-
-    const bool active =
-        dpad_up || dpad_down || brake || rotation != 0.0f;
-    if (!active) {
-      if (vehicle_gamepad_active_) {
-        vehicle_gamepad_input_ = rtc_console::VehicleControlInput();
-        vehicle_gamepad_active_ = false;
-        MergeVehicleInputs();
-        SendVehicleDriveCommand(true);
-        vehicle_control_enabled_ = vehicle_keyboard_active_;
-      }
-      return;
-    }
-
-    vehicle_gamepad_input_ = rtc_console::VehicleControlInput();
-    vehicle_gamepad_input_.forward = dpad_up && !dpad_down;
-    vehicle_gamepad_input_.reverse = dpad_down && !dpad_up;
-    vehicle_gamepad_input_.left = rotation < 0.0f;
-    vehicle_gamepad_input_.right = rotation > 0.0f;
-    vehicle_gamepad_input_.emergency_stop = brake;
-    vehicle_gamepad_active_ = true;
-    vehicle_control_enabled_ = true;
+  void ResetYoloStatus() {
+    yolo_status_known_ = false;
+    yolo_toggle_pending_ = false;
+    yolo_toggle_queued_ = false;
+    last_yolo_status_query_ms_ = 0;
   }
 
   void ToggleYolo() {
+    const RtcSessionId target = yolo_targets_.selected_target();
+    if (target == 0) {
+      AppendLog("YOLO toggle skipped: select an edge session");
+      return;
+    }
     if (yolo_toggle_pending_) {
       AppendLog("YOLO toggle skipped: waiting for edge response");
       return;
@@ -1715,7 +1323,7 @@ class RtcConsoleApp {
       return;
     }
     const bool target_enabled = !yolo_enabled_;
-    if (SendYoloControl(vts_rtc::vision::YoloControlType::SetEnabled,
+    if (SendYoloControl(target, vts_rtc::vision::YoloControlType::SetEnabled,
                         target_enabled)) {
       yolo_toggle_pending_ = true;
       if (!target_enabled) {
@@ -1734,10 +1342,11 @@ class RtcConsoleApp {
                   : "Video view switched to stereo");
   }
 
-  bool SendYoloControl(vts_rtc::vision::YoloControlType type, bool enabled) {
-    const RtcSessionId target = vehicle_control_targets_.selected_target();
-    if (target == 0 || !vehicle_control_targets_.selected_target_ready()) {
-      AppendLog("YOLO control skipped: select a ready vehicle target");
+  bool SendYoloControl(RtcSessionId target,
+                       vts_rtc::vision::YoloControlType type,
+                       bool enabled) {
+    if (target == 0 || target != yolo_targets_.selected_target()) {
+      AppendLog("YOLO control skipped: edge session changed");
       return false;
     }
     const auto encoded = vts_rtc::vision::EncodeYoloControl(
@@ -1764,163 +1373,16 @@ class RtcConsoleApp {
                        kYoloStatusRetryMs)) {
       return;
     }
-    const RtcSessionId target = vehicle_control_targets_.selected_target();
-    if (target == 0 || !vehicle_control_targets_.selected_target_ready()) {
+    const RtcSessionId target = yolo_targets_.selected_target();
+    if (target == 0) {
       return;
     }
     last_yolo_status_query_ms_ = now_ms;
-    if (!SendYoloControl(vts_rtc::vision::YoloControlType::QueryStatus,
+    if (!SendYoloControl(target, vts_rtc::vision::YoloControlType::QueryStatus,
                          false)) {
       return;
     }
     AppendLog("YOLO status query sent");
-  }
-
-  void MergeVehicleInputs() {
-    if (vehicle_keyboard_input_.emergency_stop) {
-      vehicle_input_ = vehicle_keyboard_input_;
-      return;
-    }
-    if (vehicle_gamepad_active_) {
-      vehicle_input_ = vehicle_gamepad_input_;
-      return;
-    }
-    if (vehicle_keyboard_active_) {
-      vehicle_input_ = vehicle_keyboard_input_;
-      return;
-    }
-    vehicle_input_ = rtc_console::VehicleControlInput();
-  }
-
-  vts_rtc::vehicle::DriveCommand CurrentVehicleDriveCommand() const {
-    rtc_console::VehicleControlInput input = vehicle_input_;
-    input.throttle = vehicle_throttle_;
-    return rtc_console::MakeVehicleDriveCommand(input);
-  }
-
-  bool IsSameVehicleCommand(
-      const vts_rtc::vehicle::DriveCommand& lhs,
-      const vts_rtc::vehicle::DriveCommand& rhs) const {
-    return lhs.drive_direction == rhs.drive_direction &&
-           lhs.steering_direction == rhs.steering_direction &&
-           lhs.throttle == rhs.throttle && lhs.brake == rhs.brake;
-  }
-
-  void TickVehicleControl(uint64_t now_ms) {
-    if (!vehicle_control_enabled_) {
-      return;
-    }
-    if (!vehicle_control_targets_.selected_target_ready()) {
-      return;
-    }
-    if (now_ms - last_vehicle_control_sent_ms_ < kVehicleDriveIntervalMs) {
-      return;
-    }
-    last_vehicle_control_sent_ms_ = now_ms;
-    SendVehicleDriveCommand(false);
-  }
-
-  bool SendVehicleDriveCommand(bool force_log) {
-    const vts_rtc::vehicle::DriveCommand command =
-        CurrentVehicleDriveCommand();
-    if (!gamepad_dog_actions_.AllowsDriveCommand(command.brake > 0.0f)) {
-      return false;
-    }
-    const RtcSessionId target =
-        vehicle_control_targets_.selected_target();
-    if (target == 0) {
-      if (force_log) {
-        AppendLog("Vehicle control skipped: select a vehicle target");
-      }
-      return false;
-    }
-    if (!vehicle_control_targets_.selected_target_ready()) {
-      if (force_log) {
-        AppendLog("Vehicle control skipped: selected target is not ready");
-      }
-      return false;
-    }
-
-    const vts_rtc::vehicle::EncodeResult encoded =
-        vts_rtc::vehicle::EncodeDriveCommand(vehicle_control_seq_++, command);
-    if (!encoded) {
-      AppendLog(std::string("Vehicle control encode failed: ") +
-                encoded.error_message);
-      return false;
-    }
-
-    const RtcErrorCode code = RtcSendData(
-        target, vts_rtc::vehicle::kVehicleControlChannelLabel,
-        reinterpret_cast<const char*>(encoded.payload.data()),
-        encoded.payload.size());
-    const bool ok = code == RtcErrorCode::OK;
-    const bool command_changed =
-        !has_last_vehicle_command_ ||
-        !IsSameVehicleCommand(command, last_vehicle_command_);
-    if (!ok) {
-      const uint64_t now_ms = SteadyTimeMs();
-      if (force_log || now_ms - last_vehicle_send_error_log_ms_ >= 1000) {
-        AppendLogWithCode("RtcSendData(vehicle.control.v1)", code);
-        last_vehicle_send_error_log_ms_ = now_ms;
-      }
-      return false;
-    }
-
-    if (force_log || command_changed) {
-      std::ostringstream oss;
-      oss << "Vehicle control sent to " << target
-          << " drive=" << DriveDirectionText(command.drive_direction)
-          << " steering=" << SteeringDirectionText(command.steering_direction)
-          << " throttle=" << command.throttle
-          << " brake=" << command.brake;
-      AppendLog(oss.str());
-    }
-    last_vehicle_command_ = command;
-    has_last_vehicle_command_ = true;
-    return true;
-  }
-
-  bool SendVehicleDogAction(vts_rtc::vehicle::DogActionType action,
-                            float speed,
-                            bool log_success = true) {
-    const RtcSessionId target =
-        vehicle_control_targets_.selected_target();
-    if (target == 0) {
-      AppendLog("Dog action skipped: select a vehicle target");
-      return false;
-    }
-    if (!vehicle_control_targets_.selected_target_ready()) {
-      AppendLog("Dog action skipped: selected target is not ready");
-      return false;
-    }
-
-    vts_rtc::vehicle::DogAction dog_action;
-    dog_action.request_id = vehicle_event_request_id_++;
-    dog_action.action = action;
-    dog_action.speed = speed;
-    const vts_rtc::vehicle::EncodeResult encoded =
-        vts_rtc::vehicle::EncodeDogAction(vehicle_control_seq_++, dog_action);
-    if (!encoded) {
-      AppendLog(std::string("Dog action encode failed: ") +
-                encoded.error_message);
-      return false;
-    }
-
-    const RtcErrorCode code = RtcSendData(
-        target, vts_rtc::vehicle::kVehicleEventChannelLabel,
-        reinterpret_cast<const char*>(encoded.payload.data()),
-        encoded.payload.size());
-    if (code != RtcErrorCode::OK) {
-      AppendLogWithCode("RtcSendData(vehicle.event.v1 dog_action)", code);
-      return false;
-    }
-
-    if (log_success) {
-      AppendLog(std::string("Dog action queued: ") + DogActionText(action));
-    }
-    vehicle_event_acks_.TrackDogAction(dog_action.request_id, action,
-                                       log_success);
-    return true;
   }
 
   bool IsFrameVisible(const VideoFrameView& frame) const {
@@ -2991,22 +2453,13 @@ class RtcConsoleApp {
     if (pending_reset_session_state_.exchange(false)) {
       ResetSessionStateOnUi();
     }
-    if (pending_reset_vehicle_control_.exchange(false)) {
-      ResetVehicleControlOnUi(false);
-    }
-    const uint32_t target =
-        vehicle_control_targets_.SelectFirstReadyTarget();
-    if (target != 0) {
-      AppendLog(std::string("Vehicle control target auto-selected: ") +
-                std::to_string(target));
+    const RtcSessionId target = yolo_targets_.SelectFirstReadyTarget();
+    if (target != 0 || yolo_targets_.selected_target() == 0) {
+      ResetYoloStatus();
     }
   }
 
   void RequestSessionStateReset() { pending_reset_session_state_.store(true); }
-
-  void RequestVehicleControlReset() {
-    pending_reset_vehicle_control_.store(true);
-  }
 
   void ResetSessionStateOnUi() {
     StopMediaFeed();
@@ -3027,26 +2480,11 @@ class RtcConsoleApp {
       std::lock_guard<std::mutex> lock(vision_detection_mutex_);
       vision_detections_by_source_.clear();
     }
-    {
-      std::lock_guard<std::mutex> lock(edge_feedback_mutex_);
-      edge_feedback_by_session_.clear();
-    }
 
     remote_video_frames_.store(0);
     remote_audio_frames_.store(0);
     remote_video_frame_seq_.store(0);
     ReleaseVideoTextures();
-  }
-
-  void ResetVehicleControlOnUi(bool clear_targets) {
-    if (clear_targets) {
-      vehicle_control_targets_.Clear();
-    }
-    vehicle_control_enabled_ = false;
-    ClearVehicleInput();
-    gamepad_dog_actions_.Reset();
-    vehicle_event_acks_.Clear();
-    has_last_vehicle_command_ = false;
   }
 
   void QueryRooms() {
@@ -3282,15 +2720,11 @@ class RtcConsoleApp {
     instance_->AppendLog(oss.str());
 
     if (state == RtcP2PState::P2PConnected) {
-      instance_->vehicle_control_targets_.SetP2PConnected(sessionid, true);
-      instance_->AppendLog("Vehicle peer connected");
+      instance_->yolo_targets_.SetP2PConnected(sessionid, true);
     }
     if (state == RtcP2PState::P2PDisconnected || state == RtcP2PState::P2PClosed ||
         state == RtcP2PState::P2PFailed) {
-      if (instance_->vehicle_control_targets_.SetP2PConnected(sessionid,
-                                                               false)) {
-        instance_->RequestVehicleControlReset();
-      }
+      instance_->yolo_targets_.SetP2PConnected(sessionid, false);
       instance_->RequestSessionStateReset();
     }
   }
@@ -3306,27 +2740,9 @@ class RtcConsoleApp {
     instance_->AppendLog(oss.str());
 
     if (label &&
-        std::strcmp(label, vts_rtc::vehicle::kVehicleControlChannelLabel) == 0) {
-      const bool open = state == RtcDataChannelState::DataChannelOpen;
-      instance_->vehicle_control_targets_.SetControlChannelOpen(sessionid,
-                                                                 open);
-      if (open) {
-        instance_->SendYoloControl(
-            vts_rtc::vision::YoloControlType::QueryStatus, false);
-      }
-    }
-    if (label &&
-        std::strcmp(label, vts_rtc::vision::kYoloControlChannelLabel) == 0 &&
-        state == RtcDataChannelState::DataChannelOpen) {
-      instance_->AppendLog("YOLO control channel ready");
-      instance_->SendYoloControl(
-          vts_rtc::vision::YoloControlType::QueryStatus, false);
-    } else if (label &&
-               std::strcmp(label,
-                           vts_rtc::vision::kYoloControlChannelLabel) == 0 &&
-               state == RtcDataChannelState::DataChannelClosed) {
-      instance_->yolo_status_known_ = false;
-      instance_->yolo_toggle_pending_ = false;
+        std::strcmp(label, vts_rtc::vision::kYoloControlChannelLabel) == 0) {
+      instance_->yolo_targets_.SetChannelOpen(
+          sessionid, state == RtcDataChannelState::DataChannelOpen);
     }
   }
 
@@ -3358,16 +2774,6 @@ class RtcConsoleApp {
       instance_->HandleYoloControlMessage(remote_sessionid, msg, msg_size);
       return;
     }
-    if (label &&
-        std::strcmp(label, vts_rtc::vehicle::kVehicleEventChannelLabel) == 0) {
-      instance_->HandleVehicleEventMessage(remote_sessionid, msg, msg_size);
-      return;
-    }
-    if (label &&
-        std::strcmp(label, vts_rtc::vehicle::kVehicleStateChannelLabel) == 0) {
-      instance_->HandleVehicleStateMessage(remote_sessionid, msg, msg_size);
-      return;
-    }
 
     std::ostringstream oss;
     oss << "Recv msg from " << remote_sessionid << " [" << (label ? label : "")
@@ -3379,54 +2785,13 @@ class RtcConsoleApp {
     instance_->AppendLog(oss.str());
   }
 
-  void HandleVehicleEventMessage(RtcSessionId remote_sessionid,
-                                 const char* msg,
-                                 size_t msg_size) {
-    if (!msg || msg_size == 0) {
-      AppendLog("Vehicle event decode failed: empty payload");
-      return;
-    }
-    const vts_rtc::vehicle::DecodeResult decoded =
-        vts_rtc::vehicle::DecodeEnvelope(
-            reinterpret_cast<const uint8_t*>(msg), msg_size);
-    if (!decoded ||
-        decoded.envelope.type != vts_rtc::vehicle::MessageType::EventAck) {
-      std::ostringstream oss;
-      oss << "Vehicle event decode failed from " << remote_sessionid;
-      if (!decoded) {
-        oss << ": " << decoded.error_message;
-      } else {
-        oss << ": unexpected message type";
-      }
-      AppendLog(oss.str());
-      return;
-    }
-
-    const vts_rtc::vehicle::EventAck& ack = decoded.envelope.event_ack;
-    rtc_console::DogActionAckContext context;
-    if (vehicle_event_acks_.ResolveDogAction(ack.request_id, &context)) {
-      if (context.log_result || !ack.accepted) {
-        std::ostringstream oss;
-        oss << "Dog action result: action=" << DogActionText(context.action)
-            << " request_id=" << ack.request_id
-            << " accepted=" << (ack.accepted ? "true" : "false")
-            << " error=" << VehicleErrorCodeText(ack.error_code);
-        AppendLog(oss.str());
-      }
-      return;
-    }
-
-    std::ostringstream oss;
-    oss << "Vehicle event ack from " << remote_sessionid
-        << " request_id=" << ack.request_id
-        << " accepted=" << (ack.accepted ? "true" : "false")
-        << " error=" << VehicleErrorCodeText(ack.error_code);
-    AppendLog(oss.str());
-  }
-
   void HandleYoloControlMessage(RtcSessionId remote_sessionid,
                                 const char* msg,
                                 size_t msg_size) {
+    if (remote_sessionid == 0 ||
+        remote_sessionid != yolo_targets_.selected_target()) {
+      return;
+    }
     const auto decoded = vts_rtc::vision::DecodeYoloControl(
         reinterpret_cast<const uint8_t*>(msg), msg_size);
     if (!decoded) {
@@ -3456,7 +2821,8 @@ class RtcConsoleApp {
     if (decoded.envelope.type == vts_rtc::vision::YoloControlType::Status &&
         yolo_toggle_queued_.exchange(false)) {
       const bool requested_state = !yolo_enabled_.load();
-      if (SendYoloControl(vts_rtc::vision::YoloControlType::SetEnabled,
+      if (SendYoloControl(remote_sessionid,
+                          vts_rtc::vision::YoloControlType::SetEnabled,
                           requested_state)) {
         yolo_toggle_pending_ = true;
         AppendLog(std::string("YOLO queued toggle sent: ") +
@@ -3471,66 +2837,6 @@ class RtcConsoleApp {
   void ClearVisionDetectionOverlays() {
     std::lock_guard<std::mutex> lock(vision_detection_mutex_);
     vision_detections_by_source_.clear();
-  }
-
-  void HandleVehicleStateMessage(RtcSessionId remote_sessionid,
-                                 const char* msg,
-                                 size_t msg_size) {
-    if (!msg || msg_size == 0) {
-      std::ostringstream oss;
-      oss << "Vehicle state decode failed from " << remote_sessionid
-          << ": empty payload";
-      AppendLog(oss.str());
-      return;
-    }
-
-    const vts_rtc::vehicle::DecodeResult decoded =
-        vts_rtc::vehicle::DecodeEnvelope(
-            reinterpret_cast<const uint8_t*>(msg), msg_size);
-    if (!decoded) {
-      std::ostringstream oss;
-      oss << "Vehicle state decode failed from " << remote_sessionid
-          << " bytes=" << msg_size << ": " << decoded.error_message;
-      AppendLog(oss.str());
-      return;
-    }
-    if (decoded.envelope.type !=
-        vts_rtc::vehicle::MessageType::VehicleState) {
-      std::ostringstream oss;
-      oss << "Vehicle state decode failed from " << remote_sessionid
-          << " bytes=" << msg_size << ": unexpected message type="
-          << static_cast<uint32_t>(decoded.envelope.type);
-      AppendLog(oss.str());
-      return;
-    }
-
-    const vts_rtc::vehicle::VehicleState& state =
-        decoded.envelope.vehicle_state;
-    const auto now = std::chrono::steady_clock::now();
-    {
-      std::lock_guard<std::mutex> lock(edge_feedback_mutex_);
-      EdgeFeedbackView& feedback =
-          edge_feedback_by_session_[remote_sessionid];
-      feedback.envelope_seq = decoded.envelope.seq;
-      feedback.state = state;
-      feedback.updated_at = now;
-    }
-    if (!vehicle_state_log_limiter_.ShouldLog(
-            static_cast<uint64_t>(remote_sessionid),
-            static_cast<uint32_t>(state.active_gear), state.watchdog_stopped,
-            now)) {
-      return;
-    }
-
-    std::ostringstream oss;
-    oss << "Vehicle state from " << remote_sessionid << " ["
-        << vts_rtc::vehicle::kVehicleStateChannelLabel << "] bytes="
-        << msg_size << " seq=" << decoded.envelope.seq
-        << " active_gear=" << VehicleGearText(state.active_gear)
-        << " last_received_drive_seq=" << state.last_received_drive_seq
-        << " watchdog_stopped="
-        << (state.watchdog_stopped ? "true" : "false");
-    AppendLog(oss.str());
   }
 
   void HandleVisionDetectionMessage(RtcSessionId remote_sessionid,
@@ -3701,22 +3007,17 @@ class RtcConsoleApp {
   std::atomic<uint64_t> remote_audio_frames_{0};
   std::atomic<uint64_t> remote_video_frame_seq_{0};
   std::atomic<bool> pending_reset_session_state_{false};
-  std::atomic<bool> pending_reset_vehicle_control_{false};
-  rtc_console::VehicleControlTargetRegistry vehicle_control_targets_;
+  rtc_console::YoloTargets yolo_targets_;
   RtcAudioPlayer remote_audio_player_;
   SDLOpenGLWindow* ui_window_ = nullptr;
 
   std::mutex log_mutex_;
   std::vector<std::string> logs_;
-  rtc_console::VehicleStateLogLimiter vehicle_state_log_limiter_;
   bool auto_scroll_ = true;
   bool show_netstats_ = false;
   bool show_eventlog_ = false;
   bool focus_netstats_hint_ = false;
   bool focus_eventlog_hint_ = false;
-  bool vehicle_control_enabled_ = false;
-  bool vehicle_keyboard_active_ = false;
-  bool vehicle_gamepad_active_ = false;
   bool last_gamepad_x_down_ = false;
   bool last_gamepad_b_down_ = false;
   std::atomic<bool> yolo_enabled_{false};
@@ -3725,20 +3026,7 @@ class RtcConsoleApp {
   std::atomic<bool> yolo_toggle_queued_{false};
   std::atomic<uint64_t> yolo_control_seq_{1};
   uint64_t last_yolo_status_query_ms_ = 0;
-  float vehicle_throttle_ = 0.5f;
-  rtc_console::VehicleControlInput vehicle_keyboard_input_;
-  rtc_console::VehicleControlInput vehicle_gamepad_input_;
-  rtc_console::VehicleControlInput vehicle_input_;
   SDL_Gamepad* gamepad_ = nullptr;
-  uint64_t last_gamepad_throttle_change_ms_ = 0;
-  rtc_console::GamepadDogActionState gamepad_dog_actions_;
-  rtc_console::VehicleEventAckTracker vehicle_event_acks_;
-  uint64_t vehicle_control_seq_ = 1;
-  uint64_t vehicle_event_request_id_ = 1;
-  uint64_t last_vehicle_control_sent_ms_ = 0;
-  uint64_t last_vehicle_send_error_log_ms_ = 0;
-  bool has_last_vehicle_command_ = false;
-  vts_rtc::vehicle::DriveCommand last_vehicle_command_;
 
   std::mutex stats_mutex_;
   std::map<std::string, NetStatsView> net_stats_;
@@ -3750,8 +3038,6 @@ class RtcConsoleApp {
   std::mutex vision_detection_mutex_;
   std::map<std::string, VisionDetectionOverlayView> vision_detections_by_source_;
   std::map<uint32_t, std::string> vision_class_labels_by_id_;
-  std::mutex edge_feedback_mutex_;
-  std::map<uint32_t, EdgeFeedbackView> edge_feedback_by_session_;
   bool render_lr_pixel_interleave_ = true;
   rtc_console::StereoTestPattern stereo_test_pattern_ =
       rtc_console::StereoTestPattern::kNormal;

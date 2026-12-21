@@ -7,16 +7,12 @@
 #include "rtc_logging/rtc_logging.h"
 #include "rtc_runtime/process_runtime.h"
 #include "rtc_runtime/rtc_session.h"
-#include "rtc_vehicle/vehicle_control_interface.h"
-#include "rtc_vehicle_protocol/vehicle_control_protocol.h"
 #include "rtc_vision/vision_detection_codec.h"
 #include "rtc_vision/view_control_protocol.h"
 #include "rtc_vision/yolo_control_protocol.h"
-#include "rtc_dog/dog_command_forwarder.h"
 
 #include <stdint.h>
 
-#include <algorithm>
 #include <chrono>
 #include <condition_variable>
 #include <mutex>
@@ -31,7 +27,7 @@ namespace {
 using rtc_runtime::RtcSession;
 
 constexpr uint64_t kInactiveVideoViewSendIntervalMs = 1000;
-constexpr uint64_t kMaxMainLoopSleepMs = 10;
+constexpr uint64_t kMainLoopSleepMs = 10;
 
 rtc_edge::SingleCameraStreamingModuleOptions MakeSurroundCameraOptions(
     const SurroundCameraOptions& surround,
@@ -436,22 +432,13 @@ RtcSession::ExternalVideoSourceConfig MakeVideoSource(
   return source;
 }
 
-RtcSession::Features MakeVehicleRtcFeatures(
+RtcSession::Features MakeRtcFeatures(
     const SurroundCameraOptions& surround) {
   RtcSession::Features features;
   features.enable_data_channel = false;
   features.enable_external_video_source = true;
   features.external_video_source_id = rtc_edge::kStereoCameraVideoSourceId;
   features.room_action = RtcSession::RoomAction::Join;
-  features.additional_data_channels.push_back(MakeDataChannel(
-      vts_rtc::vehicle::kVehicleControlChannelLabel, RtcPriorityType::High,
-      false, 0));
-  features.additional_data_channels.push_back(MakeDataChannel(
-      vts_rtc::vehicle::kVehicleEventChannelLabel, RtcPriorityType::High,
-      true, -1));
-  features.additional_data_channels.push_back(MakeDataChannel(
-      vts_rtc::vehicle::kVehicleStateChannelLabel, RtcPriorityType::Medium,
-      false, 0));
   features.additional_data_channels.push_back(MakeDataChannel(
       vts_rtc::vision::kVideoViewControlChannelLabel, RtcPriorityType::High,
       true, -1));
@@ -481,13 +468,6 @@ RtcSession::Features MakeVehicleRtcFeatures(
   return features;
 }
 
-uint64_t GetSteadyTimeMs() {
-  return static_cast<uint64_t>(
-      std::chrono::duration_cast<std::chrono::milliseconds>(
-          std::chrono::steady_clock::now().time_since_epoch())
-          .count());
-}
-
 bool SendControlData(RtcSessionId remote_sessionid,
                      const char* label,
                      const std::vector<uint8_t>& payload) {
@@ -499,16 +479,7 @@ bool SendControlData(RtcSessionId remote_sessionid,
                      payload.size()) == RtcErrorCode::OK;
 }
 
-void WriteInfoLog(const std::string& message) {
-  rtc_logging::LogInfo(message);
-}
-
-void WriteErrorLog(const std::string& message) {
-  rtc_logging::LogError(message);
-}
-
 void HandleReceivedMessage(
-    rtc_vehicle::VehicleControlModule* control_module,
     EdgeCameraModules* camera_modules,
     RtcSessionId remote_sessionid,
     RtcDataChannelLabel label,
@@ -568,103 +539,31 @@ void HandleReceivedMessage(
     rtc_logging::LogInfo(std::string("YOLO ") +
                          (accepted ? "enabled state: " : "control rejected: ") +
                          (enabled ? "on" : "off"));
-    return;
-  }
-  if (control_module == nullptr) {
-    return;
-  }
-  control_module->EnqueueMessage(remote_sessionid, label, message,
-                                 message_size);
-}
-
-void HandleP2PState(rtc_vehicle::VehicleControlModule* control_module,
-                    RtcSessionId remote_sessionid,
-                    RtcP2PState state) {
-  if (control_module == nullptr) {
-    return;
-  }
-  control_module->EnqueueP2PState(remote_sessionid, state);
-}
-
-void HandleDataChannelState(
-    rtc_vehicle::VehicleControlModule* control_module,
-    RtcSessionId remote_sessionid,
-    RtcDataChannelLabel label,
-    RtcDataChannelState state) {
-  if (control_module == nullptr || label == nullptr ||
-      state != DataChannelClosed) {
-    return;
-  }
-
-  const std::string channel(label);
-  const bool is_control_channel =
-      channel == vts_rtc::vehicle::kVehicleControlChannelLabel;
-  const bool is_event_channel =
-      channel == vts_rtc::vehicle::kVehicleEventChannelLabel;
-  if (is_control_channel || is_event_channel) {
-    control_module->EnqueueP2PState(remote_sessionid, P2PClosed);
   }
 }
 
-void HandleServerConnectionState(
-    rtc_vehicle::VehicleControlModule* control_module,
-    RtcServerConnectionState state) {
-  if (control_module != nullptr && state != ServerLogined) {
-    control_module->EnqueueTransportDisconnected();
-  }
-}
-
-RtcSession::Callbacks MakeVehicleRtcCallbacks(
-    rtc_vehicle::VehicleControlModule* control_module,
-    EdgeCameraModules* camera_modules) {
+RtcSession::Callbacks MakeRtcCallbacks(EdgeCameraModules* camera_modules) {
   RtcSession::Callbacks callbacks;
-
-  // RTC 回调需要记住控制模块指针，这里的 lambda 只负责转发参数。
   callbacks.recv_message =
-      [control_module, camera_modules](RtcSessionId remote_sessionid,
-                                       RtcDataChannelLabel label,
-                                       const char* message,
-                                       size_t message_size) {
-        HandleReceivedMessage(control_module, camera_modules, remote_sessionid,
-                              label, message, message_size);
-      };
-  callbacks.p2p_state =
-      [control_module](RtcSessionId remote_sessionid, RtcP2PState state) {
-        HandleP2PState(control_module, remote_sessionid, state);
-      };
-  callbacks.datachannel_state =
-      [control_module](RtcSessionId remote_sessionid,
-                       RtcDataChannelLabel label,
-                       RtcDataChannelState state) {
-        HandleDataChannelState(control_module, remote_sessionid, label, state);
-      };
-  callbacks.server_connection_state =
-      [control_module](RtcServerConnectionState state) {
-        HandleServerConnectionState(control_module, state);
+      [camera_modules](RtcSessionId remote_sessionid, RtcDataChannelLabel label,
+                       const char* message, size_t message_size) {
+        HandleReceivedMessage(camera_modules, remote_sessionid, label, message,
+                              message_size);
       };
   return callbacks;
 }
 
-void ShutdownApplication(
-    rtc_vehicle::VehicleControlModule& control_module,
-    RtcSession& rtc_session,
-    EdgeCameraModules& camera_modules) {
-  control_module.Shutdown();
+void ShutdownApplication(RtcSession& rtc_session,
+                         EdgeCameraModules& camera_modules) {
   camera_modules.Stop();
   rtc_session.Shutdown();
 }
 
 void RunMainLoop(const EdgeOptions& options,
-                 rtc_vehicle::VehicleControlModule& control_module,
                  RtcSession& rtc_session,
                  EdgeCameraModules& camera_modules) {
-  const uint64_t main_loop_sleep_ms =
-      std::max<uint64_t>(
-          1, std::min<uint64_t>(kMaxMainLoopSleepMs,
-                                options.control.state_interval_ms));
   while (!rtc_runtime::StopRequested()) {
     rtc_session.Tick();
-    control_module.Tick(GetSteadyTimeMs());
 
     std::string camera_error;
     if (!camera_modules.Tick(&camera_error)) {
@@ -679,61 +578,18 @@ void RunMainLoop(const EdgeOptions& options,
         rtc_runtime::RequestStop();
       }
     }
-    std::this_thread::sleep_for(
-        std::chrono::milliseconds(main_loop_sleep_ms));
+    std::this_thread::sleep_for(std::chrono::milliseconds(kMainLoopSleepMs));
   }
 }
 
 }  // 匿名命名空间
 
 int RunEdgeApplication(const EdgeOptions& options) {
-  // 根据配置选择 VehicleControlInterface 实现：
-  //   - 启用狗控制 → DogCommandForwarder（DriveCommand → rosbridge → 狗）
-  //   - 否则       → PlaceholderVehicleControlInterface（仅日志）
-  std::unique_ptr<rtc_dog::DogCommandForwarder> dog_forwarder;
-  std::unique_ptr<rtc_vehicle::PlaceholderVehicleControlInterface>
-      placeholder_control;
-  rtc_vehicle::VehicleControlInterface* vehicle_interface = nullptr;
-
-  rtc_vehicle::VehicleControlModuleOptions control_options = options.control;
-  if (options.dog_control.enabled) {
-    rtc_dog::DogCommandForwarder::Config dog_config;
-    dog_config.rosbridge_url = options.dog_control.rosbridge_url;
-    dog_config.reconnect_interval_ms =
-        options.dog_control.reconnect_interval_ms;
-    dog_config.max_forward_speed = options.dog_control.max_forward_speed;
-    dog_config.max_angular_speed = options.dog_control.max_angular_speed;
-    dog_forwarder =
-        std::make_unique<rtc_dog::DogCommandForwarder>(dog_config);
-    vehicle_interface = dog_forwarder.get();
-    // 狗模式：可恢复故障保持停车，连接恢复后仅接受更大的新序号。
-    control_options.allow_watchdog_recovery = true;
-    control_options.allow_interface_recovery = true;
-  } else {
-    placeholder_control =
-        std::make_unique<rtc_vehicle::PlaceholderVehicleControlInterface>(
-            &WriteInfoLog);
-    vehicle_interface = placeholder_control.get();
-  }
-
-  rtc_vehicle::VehicleControlModule control_module(
-      vehicle_interface, &SendControlData, &WriteInfoLog, &WriteErrorLog,
-      control_options);
-
   EdgeCameraModules camera_modules(options);
-  const RtcSession::Callbacks callbacks =
-      MakeVehicleRtcCallbacks(&control_module, &camera_modules);
-  RtcSession rtc_session(
-      options.rtc,
-      MakeVehicleRtcFeatures(options.surround_camera),
-      callbacks);
+  RtcSession rtc_session(options.rtc, MakeRtcFeatures(options.surround_camera),
+                         MakeRtcCallbacks(&camera_modules));
 
   try {
-    std::string control_error;
-    if (!control_module.Start(&control_error)) {
-      throw std::runtime_error(std::string("Vehicle control module failed to start: ") +
-                               control_error);
-    }
     if (!rtc_session.Init()) {
       throw std::runtime_error("RTC session initialization failed");
     }
@@ -744,14 +600,14 @@ int RunEdgeApplication(const EdgeOptions& options) {
                                camera_error);
     }
 
-    RunMainLoop(options, control_module, rtc_session, camera_modules);
+    RunMainLoop(options, rtc_session, camera_modules);
   } catch (...) {
     // 运行中任意步骤失败时，都按相同顺序关闭已启动的模块。
-    ShutdownApplication(control_module, rtc_session, camera_modules);
+    ShutdownApplication(rtc_session, camera_modules);
     throw;
   }
 
-  ShutdownApplication(control_module, rtc_session, camera_modules);
+  ShutdownApplication(rtc_session, camera_modules);
   return 0;
 }
 

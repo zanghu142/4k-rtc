@@ -65,10 +65,6 @@ nlohmann::json MakeValidConfig() {
   root["edge"]["yolo"]["enabled"] = true;
   root["edge"]["yolo"]["max_fps"] = 12;
   root["edge"]["yolo"]["processing_downscale"] = 4;
-
-  root["edge"]["vehicle_control"]["watchdog_ms"] = 250;
-  root["edge"]["vehicle_control"]["state_interval_ms"] = 40;
-  root["edge"]["vehicle_control"]["max_pending_events"] = 64;
   return root;
 }
 
@@ -110,9 +106,6 @@ void TestValidConfig() {
   Check(options.camera.yolo_max_fps == 12, "load YOLO max FPS");
   Check(options.camera.yolo_processing_downscale == 4,
         "load YOLO processing downscale");
-  Check(options.control.watchdog_ms == 250, "load watchdog");
-  Check(options.control.max_pending_events == 64,
-        "load pending event limit");
   std::remove(path.c_str());
 }
 
@@ -123,19 +116,18 @@ void TestRepositoryConfig() {
   Check(!options.rtc.room_id.empty(), "load repository room");
   Check(options.camera.capture.left_device == "/dev/video0",
         "load repository left camera");
-  Check(options.camera.capture.width == 1280,
-        "load repository camera width");
+  Check(options.camera.capture.width == 3840 &&
+            options.camera.capture.height == 2160,
+        "load repository stereo capture size");
   Check(!options.surround_camera.front_device.empty(),
         "load enabled repository surround front camera");
   Check(!options.surround_camera.right_device.empty(),
         "load enabled repository surround right camera");
-  Check(options.camera.yolo_enabled, "load repository YOLO enabled");
+  Check(!options.camera.yolo_enabled, "repository starts with YOLO off");
   Check(options.camera.yolo_max_fps == 15,
         "load repository YOLO max FPS");
   Check(options.camera.yolo_processing_downscale == 2,
         "load repository YOLO processing downscale");
-  Check(options.control.watchdog_ms == 300,
-        "load repository watchdog");
 }
 
 void TestRelativeMediaPath() {
@@ -174,25 +166,6 @@ void TestRelativeMediaPath() {
   ::rmdir(config_dir.c_str());
   ::rmdir(media_dir.c_str());
   ::rmdir(root.c_str());
-}
-
-void TestInvalidWatchdog() {
-  const std::string path = "/tmp/rtc_edge_options_watchdog.json";
-  nlohmann::json config = MakeValidConfig();
-  config["edge"]["vehicle_control"]["watchdog_ms"] = 301;
-  WriteConfig(path, config);
-
-  bool rejected = false;
-  try {
-    rtc_edge_app::LoadEdgeOptions(path);
-  } catch (const std::runtime_error& ex) {
-    const std::string error_message = ex.what();
-    rejected = error_message.find("edge.vehicle_control.watchdog_ms") !=
-                   std::string::npos &&
-               IsAsciiText(error_message);
-  }
-  Check(rejected, "reject watchdog above safety limit");
-  std::remove(path.c_str());
 }
 
 void TestMissingCameraDevice() {
@@ -284,67 +257,17 @@ void TestInvalidYoloMaxFps() {
   std::remove(path.c_str());
 }
 
-void TestDogControlConfig() {
-  const std::string path = "/tmp/rtc_edge_options_dog.json";
-  nlohmann::json config = MakeValidConfig();
-  config["edge"]["dog_control"]["enabled"] = true;
-  config["edge"]["dog_control"]["rosbridge_url"] =
-      "ws://127.0.0.1:9090/bridge";
-  config["edge"]["dog_control"]["reconnect_interval_ms"] = 500;
-  config["edge"]["dog_control"]["max_forward_speed"] = 1.5;
-  config["edge"]["dog_control"]["max_angular_speed"] = 2.0;
-  WriteConfig(path, config);
-
-  const rtc_edge_app::EdgeOptions options =
-      rtc_edge_app::LoadEdgeOptions(path);
-  Check(options.dog_control.enabled, "enable dog control");
-  Check(options.dog_control.rosbridge_url ==
-            "ws://127.0.0.1:9090/bridge",
-        "load rosbridge URL");
-  Check(options.dog_control.max_forward_speed == 1.5f,
-        "load dog forward speed");
-  Check(options.dog_control.max_angular_speed == 2.0f,
-        "load dog angular speed");
-  std::remove(path.c_str());
-}
-
-void TestInvalidDogSpeed() {
-  const std::string path = "/tmp/rtc_edge_options_dog_speed.json";
-  nlohmann::json config = MakeValidConfig();
-  config["edge"]["dog_control"]["enabled"] = true;
-  config["edge"]["dog_control"]["rosbridge_url"] =
-      "ws://127.0.0.1:9090";
-  config["edge"]["dog_control"]["reconnect_interval_ms"] = 500;
-  config["edge"]["dog_control"]["max_forward_speed"] = -1.0;
-  config["edge"]["dog_control"]["max_angular_speed"] = 1.0;
-  WriteConfig(path, config);
-
-  bool rejected = false;
-  try {
-    rtc_edge_app::LoadEdgeOptions(path);
-  } catch (const std::runtime_error& ex) {
-    rejected = std::string(ex.what()).find(
-                   "edge.dog_control.max_forward_speed") !=
-               std::string::npos;
-  }
-  Check(rejected, "reject negative dog speed");
-  std::remove(path.c_str());
-}
-
 }  // 匿名命名空间
 
 int main() {
   TestValidConfig();
   TestRepositoryConfig();
   TestRelativeMediaPath();
-  TestInvalidWatchdog();
   TestMissingCameraDevice();
   TestMissingSurroundCameraDevice();
   TestEmptySurroundCameraDevice();
   TestInvalidYoloDownscale();
   TestInvalidYoloMaxFps();
-  TestDogControlConfig();
-  TestInvalidDogSpeed();
   std::cout << "rtc_edge_options_tests passed" << std::endl;
   return 0;
 }

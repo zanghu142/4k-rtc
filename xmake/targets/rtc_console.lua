@@ -1,18 +1,13 @@
 target("rtc_console")
     set_kind("binary")
     vtsrtc_add_client_dependency()
-    add_deps(
-        "rtc_vehicle_control_protocol",
-        "rtc_vision_detection_protocol"
-    )
+    add_deps("rtc_vision_detection_protocol")
     add_packages("imgui")
 
     add_files(
         vtsrtc_path("client", "apps", "rtc_console", "main.cpp"),
         vtsrtc_path("client", "apps", "rtc_console", "stereo_gpu_renderer.cpp"),
-        vtsrtc_path("client", "apps", "rtc_console", "rtc_console_options.cpp"),
-        vtsrtc_path("client", "apps", "rtc_console", "vehicle_control_sender.cpp"),
-        vtsrtc_path("client", "apps", "rtc_console", "vehicle_state_log_limiter.cpp")
+        vtsrtc_path("client", "apps", "rtc_console", "rtc_console_options.cpp")
     )
     add_includedirs(vtsrtc_path("client", "apps", "rtc_console"))
     add_packages("nanopb")
@@ -62,27 +57,10 @@ target("rtc_console_stereo_display_tests")
         "client", "apps", "rtc_console", "stereo_display_geometry_tests.cpp"))
     add_includedirs(vtsrtc_path("client", "apps", "rtc_console"))
 
-target("rtc_console_vehicle_state_log_tests")
+target("rtc_console_yolo_targets_tests")
     set_kind("binary")
     set_default(false)
-    add_files(
-        vtsrtc_path("client", "apps", "rtc_console", "vehicle_state_log_limiter.cpp"),
-        vtsrtc_path("client", "apps", "rtc_console", "vehicle_state_log_limiter_tests.cpp")
-    )
-    add_includedirs(vtsrtc_path("client", "apps", "rtc_console"))
-    if vtsrtc_on_windows() then
-        add_cxflags("/utf-8", {force = true})
-    end
-
-target("rtc_console_vehicle_control_sender_tests")
-    set_kind("binary")
-    set_default(false)
-    add_deps("rtc_vehicle_control_protocol")
-    add_files(
-        vtsrtc_path("client", "apps", "rtc_console", "vehicle_control_sender.cpp"),
-        vtsrtc_path("client", "apps", "rtc_console", "vehicle_control_sender_tests.cpp")
-    )
-    add_includedirs(vtsrtc_path("client", "apps", "rtc_console"))
+    add_files(vtsrtc_path("client", "apps", "rtc_console", "yolo_targets_tests.cpp"))
     if vtsrtc_on_windows() then
         add_cxflags("/utf-8", {force = true})
     end
