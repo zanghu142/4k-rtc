@@ -57,6 +57,18 @@ target("rtc_console_stereo_display_tests")
         "client", "apps", "rtc_console", "stereo_display_geometry_tests.cpp"))
     add_includedirs(vtsrtc_path("client", "apps", "rtc_console"))
 
+target("rtc_console_video_texture_tests")
+    set_kind("binary")
+    set_default(false)
+    add_files(vtsrtc_path("client", "apps", "rtc_console", "video_texture_tests.cpp"))
+    add_packages("imgui")
+    if vtsrtc_on_windows() then
+        add_cxflags("/utf-8", {force = true})
+        add_syslinks("opengl32")
+    elseif vtsrtc_on_linux() then
+        add_syslinks("GL")
+    end
+
 target("rtc_console_yolo_targets_tests")
     set_kind("binary")
     set_default(false)

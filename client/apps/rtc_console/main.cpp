@@ -4,6 +4,7 @@
 #include "stereo_gpu_renderer.h"
 #include "rtc_vision/vision_detection_codec.h"
 #include "rtc_vision/yolo_control_protocol.h"
+#include "video_texture.h"
 #include "yolo_targets.h"
 
 #include <imgui.h>
@@ -14,7 +15,6 @@
 #define SDL_MAIN_HANDLED
 #endif
 #include <SDL3/SDL.h>
-#include <SDL3/SDL_opengl.h>
 
 #include <algorithm>
 #include <atomic>
@@ -2254,7 +2254,7 @@ class RtcConsoleApp {
                               int render_height_pixels,
                               bool gpu_stereo) {
     if (frame.buffer.empty() || frame.width == 0 || frame.height == 0 ||
-        frame.dimension < 4) {
+        frame.dimension != 4) {
       return;
     }
 
@@ -2310,15 +2310,12 @@ class RtcConsoleApp {
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
     glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
 
-    if (texture_view.width != upload_width || texture_view.height != upload_height) {
-      glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, upload_width, upload_height, 0, GL_BGRA,
-                   GL_UNSIGNED_BYTE, upload_data);
-      texture_view.width = upload_width;
-      texture_view.height = upload_height;
-    } else {
-      glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, upload_width, upload_height, GL_BGRA,
-                      GL_UNSIGNED_BYTE, upload_data);
-    }
+    const bool resize = texture_view.width != upload_width ||
+                        texture_view.height != upload_height;
+    rtc_console::UploadVideoTexture(upload_width, upload_height, upload_data,
+                                    resize);
+    texture_view.width = upload_width;
+    texture_view.height = upload_height;
 
     glBindTexture(GL_TEXTURE_2D, 0);
     texture_view.uploaded_frame_seq = frame.frame_seq;
