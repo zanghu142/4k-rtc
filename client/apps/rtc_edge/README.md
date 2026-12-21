@@ -101,7 +101,7 @@ xmake r rtc_edge --config rtc.cfg
 
 以上为 `edge` 配置示例，需合入包含信令等根配置的完整 `rtc.cfg`。`stereo_camera` 配置双目左右设备，`surround_camera` 配置环视前后左右设备，各组相机共享采集参数。
 
-`edge.yolo.enabled` 决定初始检测状态。操作端通过 `vision.yolo_control.v1` 查询状态和切换检测；启用检测需要构建时提供 YOLO/TensorRT 支持及模型。
+通过 `edge.yolo.enabled` 配置启动时的检测状态。启用检测需要构建时提供 YOLO/TensorRT 支持及模型。桌面操作端接收并显示检测结果。
 
 为避免部分系统终端编码不兼容，配置文件和命令行错误信息统一使用 ASCII 英文。
 

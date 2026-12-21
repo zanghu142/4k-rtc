@@ -11,13 +11,12 @@
    - 房间管理
    - 实时音视频通信
    - 实时数据通信
-* rtc_console 是使用 vtsrtc + Dear ImGui 开发的操作端，支持双目视频预览、2D 显示切换和远程 YOLO 开关
+* rtc_console 是使用 vtsrtc + Dear ImGui 开发的操作端，支持双目视频预览和检测框叠加显示
 * rtc_edge 是运行在 Linux/Jetson 上的边缘端主程序，编排摄像头采集、视频推流和视觉检测
 
 ### 视频和视觉数据流
 
 ```text
-rtc_console -> vision.yolo_control.v1 -> rtc_edge
 摄像头 -> rtc_edge -> WebRTC 视频 -> rtc_console
 YOLO 检测 -> RTC 检测元数据 -> 操作端叠加显示
 ```
@@ -161,6 +160,6 @@ xmake b rtc_edge
 xmake r rtc_edge
 ```
 
-操作端自动选择首个 YOLO 通道就绪的会话，也可以在 `YOLO TARGET` 中切换设备。按 `L` 或手柄西侧按钮切换 YOLO，按 `K` 或手柄东侧按钮切换 2D 显示，按 `F11` 切换全屏。
+操作端默认按像素列交错显示左右眼画面。点击 `LR Pixel Interleave` 可切换到左右并排显示，按 `F11` 切换窗口全屏，双击视频可单独全屏查看。
 
 详细说明见 [客户端说明](client/README.md)、[边缘端说明](client/apps/rtc_edge/README.md)、[协议说明](client/protocols/README.md) 和 [开机自启动](docs/rtc_startup_service.md)。

@@ -68,11 +68,3 @@ target("rtc_console_video_texture_tests")
     elseif vtsrtc_on_linux() then
         add_syslinks("GL")
     end
-
-target("rtc_console_yolo_targets_tests")
-    set_kind("binary")
-    set_default(false)
-    add_files(vtsrtc_path("client", "apps", "rtc_console", "yolo_targets_tests.cpp"))
-    if vtsrtc_on_windows() then
-        add_cxflags("/utf-8", {force = true})
-    end

@@ -3,9 +3,7 @@
 #include "stereo_display_geometry.h"
 #include "stereo_gpu_renderer.h"
 #include "rtc_vision/vision_detection_codec.h"
-#include "rtc_vision/yolo_control_protocol.h"
 #include "video_texture.h"
-#include "yolo_targets.h"
 
 #include <imgui.h>
 #include <backends/imgui_impl_opengl3.h>
@@ -53,7 +51,6 @@ constexpr const char* kExternalAudioSource = "external_audio";
 constexpr const char* kExternalVideoSource = "merged_image";
 constexpr int kAutoOpenRetryMs = 3000;
 constexpr int kNoRenderStatusIntervalMs = 5000;
-constexpr uint64_t kYoloStatusRetryMs = 1000;
 constexpr int kMainWindowWidth = 1060;
 constexpr int kMainWindowHeight = 910;
 constexpr float kPanelLeft = 16.0f;
@@ -103,7 +100,6 @@ struct VideoTextureView {
   int height = 0;
   uint64_t uploaded_frame_seq = 0;
   bool uploaded_with_lr_interleave = false;
-  bool uploaded_as_2d = false;
   std::vector<unsigned char> remapped_buffer;
 };
 
@@ -187,28 +183,6 @@ bool RasterizeFrameToRenderedHorizontalInterleave(
   return true;
 }
 
-bool DuplicateLeftEyeAcrossFrame(const VideoFrameView& frame,
-                                 std::vector<unsigned char>* output) {
-  if (!output || frame.width < 2 || (frame.width % 2) != 0 ||
-      frame.height == 0 || frame.dimension == 0) {
-    return false;
-  }
-  const size_t frame_bytes = frame.width * frame.height * frame.dimension;
-  if (frame.buffer.size() < frame_bytes) {
-    return false;
-  }
-
-  const size_t half_row_bytes = frame.width * frame.dimension / 2;
-  const size_t row_bytes = half_row_bytes * 2;
-  output->resize(frame_bytes);
-  for (size_t y = 0; y < frame.height; ++y) {
-    const unsigned char* source = frame.buffer.data() + y * row_bytes;
-    unsigned char* destination = output->data() + y * row_bytes;
-    std::memcpy(destination, source, half_row_bytes);
-    std::memcpy(destination + half_row_bytes, source, half_row_bytes);
-  }
-  return true;
-}
 
 std::string JoinPath(const std::string& base, const std::string& leaf) {
   if (base.empty()) {
@@ -292,13 +266,6 @@ const char* P2PStateText(RtcP2PState state) {
     default:
       return "Unknown";
   }
-}
-
-uint64_t SteadyTimeMs() {
-  return static_cast<uint64_t>(
-      std::chrono::duration_cast<std::chrono::milliseconds>(
-          std::chrono::steady_clock::now().time_since_epoch())
-          .count());
 }
 
 class RtcAudioPlayer {
@@ -551,7 +518,7 @@ class RtcAudioPlayer {
 class SDLOpenGLWindow {
  public:
   bool Init(const char* title, int width, int height) {
-    if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD)) {
+    if (!SDL_Init(SDL_INIT_VIDEO)) {
       return false;
     }
     initialized_ = true;
@@ -787,7 +754,6 @@ class RtcConsoleApp {
     ReleaseVideoTextures();
     stereo_gpu_renderer_.Shutdown();
     ui_window_ = nullptr;
-    CloseGamepad();
     ImGui_ImplSDL3_Shutdown();
     ImGui_ImplOpenGL3_Shutdown();
     ImGui::DestroyContext();
@@ -887,16 +853,6 @@ class RtcConsoleApp {
     }
     AppendLog("RtcAddDataChannel(vision.detect.v1) success");
 
-    const RtcErrorCode yolo_dc_code = RtcAddDataChannel(
-        vts_rtc::vision::kYoloControlChannelLabel, RtcPriorityType::High,
-        true, -1);
-    if (yolo_dc_code != RtcErrorCode::OK) {
-      AppendLogWithCode("RtcAddDataChannel(vision.yolo_control.v1)",
-                        yolo_dc_code);
-      return false;
-    }
-    AppendLog("RtcAddDataChannel(vision.yolo_control.v1) success");
-
     rtc_inited_ = true;
     if (!options_.no_render) {
       LoadVideoSourceList();
@@ -977,15 +933,14 @@ class RtcConsoleApp {
   }
 
   void DrawUi() {
-    ApplyPendingUiActions();
+    if (pending_reset_session_state_.exchange(false)) {
+      ResetSessionStateOnUi();
+    }
     UpdatePanelLayout();
     if (ui_window_ && fullscreen_video_stream_key_.empty() &&
         ImGui::IsKeyPressed(ImGuiKey_F11)) {
       ToggleWindowFullscreen();
     }
-    UpdateVisionInputFromKeyboard();
-    UpdateVisionInputFromGamepad();
-    MaybeQueryYoloStatus(SteadyTimeMs());
     DrawControlPanel();
     DrawVideoPanel();
     if (show_netstats_) {
@@ -1005,7 +960,7 @@ class RtcConsoleApp {
     panel_left_ = kPanelLeft;
     panel_width_ = std::max(320.0f, viewport->Size.x - kPanelLeft * 2.0f);
     control_panel_top_ = kPanelTop;
-    control_panel_height_ = std::max(240.0f, viewport->Size.y * 0.30f);
+    control_panel_height_ = 6.5f * ImGui::GetFrameHeightWithSpacing();
     video_panel_top_ = control_panel_top_ + control_panel_height_ + kPanelGap;
     video_panel_height_ = std::max(
         180.0f, viewport->Size.y - video_panel_top_ - kPanelLeft);
@@ -1031,10 +986,6 @@ class RtcConsoleApp {
 
       ImGui::TableSetColumnIndex(0);
       ImGui::Text("Server: %s", ServerStateText(server_state_.load()));
-      ImGui::SameLine();
-      ImGui::Text("YOLO: %s", yolo_status_known_
-                                  ? (yolo_enabled_ ? "On" : "Off")
-                                  : "Unknown");
       ImGui::Text("Remote Frames   video=%llu   audio=%llu",
                   static_cast<unsigned long long>(remote_video_frames_.load()),
                   static_cast<unsigned long long>(remote_audio_frames_.load()));
@@ -1067,322 +1018,97 @@ class RtcConsoleApp {
     }
 
     ImGui::Separator();
-    const float body_height = ImGui::GetContentRegionAvail().y;
     if (ImGui::BeginTable("ControlBody", 2,
-                          ImGuiTableFlags_SizingStretchSame |
-                              ImGuiTableFlags_NoSavedSettings,
-                          ImVec2(-FLT_MIN, body_height))) {
-      ImGui::TableSetupColumn("Controls", ImGuiTableColumnFlags_WidthStretch,
-                              1.0f);
-      ImGui::TableSetupColumn("Vision", ImGuiTableColumnFlags_WidthStretch,
-                              1.0f);
+                          ImGuiTableFlags_SizingStretchProp |
+                              ImGuiTableFlags_NoSavedSettings)) {
+      ImGui::TableSetupColumn("SOURCE", ImGuiTableColumnFlags_WidthStretch, 0.38f);
+      ImGui::TableSetupColumn("ROOM", ImGuiTableColumnFlags_WidthStretch, 0.62f);
       ImGui::TableNextRow();
-
       ImGui::TableSetColumnIndex(0);
-      ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(10, 8));
-      ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(6, 6));
-      if (ImGui::BeginChild("ControlLeftCard", ImVec2(0, 0), true,
-                            ImGuiWindowFlags_NoScrollbar |
-                                ImGuiWindowFlags_NoScrollWithMouse)) {
-        const float side_btn_w = 96.0f;
-        const float action_btn_w = 108.0f;
+      ImGui::TextDisabled("SOURCE");
+      ImGui::TableSetColumnIndex(1);
+      ImGui::TextDisabled("ROOM");
 
-        ImGui::TextDisabled("SOURCE");
-        const float source_combo_w =
-            std::max(120.0f, ImGui::GetContentRegionAvail().x - side_btn_w - 6.0f);
-        ImGui::SetNextItemWidth(source_combo_w);
-        if (ImGui::BeginCombo(
-                "##video_source_combo",
-                video_sources_.empty() ? "(none)"
-                                       : video_sources_[selected_video_source_].c_str())) {
-          for (int i = 0; i < static_cast<int>(video_sources_.size()); ++i) {
-            const bool selected = (i == selected_video_source_);
-            if (ImGui::Selectable(video_sources_[i].c_str(), selected)) {
-              selected_video_source_ = i;
-            }
-            if (selected) {
-              ImGui::SetItemDefaultFocus();
-            }
+      ImGui::TableNextRow();
+      ImGui::TableSetColumnIndex(0);
+      const float gap = ImGui::GetStyle().ItemSpacing.x;
+      const float side_btn_w = 80.0f;
+      ImGui::SetNextItemWidth(-side_btn_w - gap);
+      if (ImGui::BeginCombo(
+              "##video_source_combo",
+              video_sources_.empty() ? "(none)"
+                                     : video_sources_[selected_video_source_].c_str())) {
+        for (int i = 0; i < static_cast<int>(video_sources_.size()); ++i) {
+          const bool selected = (i == selected_video_source_);
+          if (ImGui::Selectable(video_sources_[i].c_str(), selected)) {
+            selected_video_source_ = i;
           }
-          ImGui::EndCombo();
-        }
-        ImGui::SameLine();
-        if (ImGui::Button("Refresh", ImVec2(side_btn_w, 0))) {
-          LoadVideoSourceList();
-        }
-
-        ImGui::Spacing();
-        ImGui::TextDisabled("ROOM");
-        ImGui::SetNextItemWidth(-1.0f);
-        ImGui::InputText("##open_room_input", open_room_id_, sizeof(open_room_id_));
-        if (ImGui::Button("Open Room", ImVec2(action_btn_w, 0))) {
-          const RtcErrorCode code =
-              RtcOpenRoom(open_room_id_, RtcRoomType::VideoBroadcasting, false);
-          AppendLogWithCode("RtcOpenRoom", code);
-        }
-        ImGui::SameLine();
-        if (ImGui::Button("Close Room", ImVec2(action_btn_w, 0))) {
-          const RtcErrorCode code = RtcCloseRoom(open_room_id_);
-          AppendLogWithCode("RtcCloseRoom", code);
-        }
-
-        const float room_combo_w =
-            std::max(120.0f, ImGui::GetContentRegionAvail().x - 86.0f - 6.0f);
-        ImGui::SetNextItemWidth(room_combo_w);
-        if (ImGui::BeginCombo(
-                "##rooms_combo",
-                rooms_.empty() || selected_room_ < 0 ||
-                        selected_room_ >= static_cast<int>(rooms_.size())
-                    ? "(none)"
-                    : rooms_[selected_room_].c_str())) {
-          for (int i = 0; i < static_cast<int>(rooms_.size()); ++i) {
-            const bool selected = (i == selected_room_);
-            if (ImGui::Selectable(rooms_[i].c_str(), selected)) {
-              selected_room_ = i;
-            }
-            if (selected) {
-              ImGui::SetItemDefaultFocus();
-            }
-          }
-          ImGui::EndCombo();
-        }
-        ImGui::SameLine();
-        if (ImGui::Button("Query", ImVec2(80.0f, 0))) {
-          QueryRooms();
-        }
-        if (ImGui::Button("Join Room", ImVec2(action_btn_w, 0))) {
-          JoinSelectedRoom();
-        }
-        ImGui::SameLine();
-        if (ImGui::Button("Leave Room", ImVec2(action_btn_w, 0))) {
-          const RtcErrorCode code = RtcLeaveRoom();
-          AppendLogWithCode("RtcLeaveRoom", code);
-          if (code == RtcErrorCode::OK) {
-            ResetSessionStateOnUi();
-            yolo_targets_.Clear();
-            ResetYoloStatus();
+          if (selected) {
+            ImGui::SetItemDefaultFocus();
           }
         }
+        ImGui::EndCombo();
       }
-      ImGui::EndChild();
-      ImGui::PopStyleVar(2);
+      ImGui::SameLine();
+      if (ImGui::Button("Refresh", ImVec2(side_btn_w, 0))) {
+        LoadVideoSourceList();
+      }
 
       ImGui::TableSetColumnIndex(1);
-      ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(10, 8));
-      ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(6, 6));
-      if (ImGui::BeginChild("VisionCard", ImVec2(0, 0), true)) {
-        DrawVisionControls();
+      const float action_btn_w = 96.0f;
+      const float actions_width = 2.0f * (action_btn_w + gap);
+      ImGui::SetNextItemWidth(-actions_width);
+      ImGui::InputText("##open_room_input", open_room_id_, sizeof(open_room_id_));
+      ImGui::SameLine();
+      if (ImGui::Button("Open Room", ImVec2(action_btn_w, 0))) {
+        const RtcErrorCode code =
+            RtcOpenRoom(open_room_id_, RtcRoomType::VideoBroadcasting, false);
+        AppendLogWithCode("RtcOpenRoom", code);
       }
-      ImGui::EndChild();
-      ImGui::PopStyleVar(2);
+      ImGui::SameLine();
+      if (ImGui::Button("Close Room", ImVec2(action_btn_w, 0))) {
+        const RtcErrorCode code = RtcCloseRoom(open_room_id_);
+        AppendLogWithCode("RtcCloseRoom", code);
+      }
 
+      ImGui::SetNextItemWidth(-actions_width - side_btn_w - gap);
+      if (ImGui::BeginCombo(
+              "##rooms_combo",
+              rooms_.empty() || selected_room_ < 0 ||
+                      selected_room_ >= static_cast<int>(rooms_.size())
+                  ? "(none)"
+                  : rooms_[selected_room_].c_str())) {
+        for (int i = 0; i < static_cast<int>(rooms_.size()); ++i) {
+          const bool selected = (i == selected_room_);
+          if (ImGui::Selectable(rooms_[i].c_str(), selected)) {
+            selected_room_ = i;
+          }
+          if (selected) {
+            ImGui::SetItemDefaultFocus();
+          }
+        }
+        ImGui::EndCombo();
+      }
+      ImGui::SameLine();
+      if (ImGui::Button("Query", ImVec2(side_btn_w, 0))) {
+        QueryRooms();
+      }
+      ImGui::SameLine();
+      if (ImGui::Button("Join Room", ImVec2(action_btn_w, 0))) {
+        JoinSelectedRoom();
+      }
+      ImGui::SameLine();
+      if (ImGui::Button("Leave Room", ImVec2(action_btn_w, 0))) {
+        const RtcErrorCode code = RtcLeaveRoom();
+        AppendLogWithCode("RtcLeaveRoom", code);
+        if (code == RtcErrorCode::OK) {
+          ResetSessionStateOnUi();
+        }
+      }
       ImGui::EndTable();
     }
 
     ImGui::End();
-  }
-
-  void DrawVisionControls() {
-    const auto targets = yolo_targets_.AvailableTargets();
-    const RtcSessionId selected = yolo_targets_.selected_target();
-    const std::string preview =
-        selected == 0 ? "Select edge session"
-                      : std::string("session ") + std::to_string(selected);
-
-    ImGui::TextDisabled("YOLO TARGET");
-    ImGui::SetNextItemWidth(-1.0f);
-    if (ImGui::BeginCombo("##yolo_target_combo", preview.c_str())) {
-      const bool none_selected = selected == 0;
-      if (ImGui::Selectable("(none)", none_selected)) {
-        yolo_targets_.SelectTarget(0);
-        ResetYoloStatus();
-      }
-      if (none_selected) {
-        ImGui::SetItemDefaultFocus();
-      }
-
-      for (uint32_t target : targets) {
-        const std::string label =
-            std::string("session ") + std::to_string(target);
-        const bool target_selected = selected == target;
-        if (ImGui::Selectable(label.c_str(), target_selected) &&
-            !target_selected && yolo_targets_.SelectTarget(target)) {
-          ResetYoloStatus();
-        }
-        if (target_selected) {
-          ImGui::SetItemDefaultFocus();
-        }
-      }
-      ImGui::EndCombo();
-    }
-    ImGui::BeginDisabled(selected == 0 || yolo_toggle_pending_);
-    if (ImGui::Button("Toggle YOLO (L)")) {
-      ToggleYolo();
-    }
-    ImGui::EndDisabled();
-    ImGui::Spacing();
-    ImGui::TextDisabled("DISPLAY");
-    if (ImGui::Button(render_2d_view_ ? "Switch to stereo (K)"
-                                    : "Switch to 2D (K)")) {
-      Toggle2DView();
-    }
-  }
-
-  void UpdateVisionInputFromKeyboard() {
-    if (ImGui::GetIO().WantTextInput) {
-      return;
-    }
-    if (ImGui::IsKeyPressed(ImGuiKey_L, false)) {
-      ToggleYolo();
-    }
-    if (ImGui::IsKeyPressed(ImGuiKey_K, false)) {
-      Toggle2DView();
-    }
-  }
-
-  void CloseGamepad() {
-    if (gamepad_) {
-      SDL_CloseGamepad(gamepad_);
-      gamepad_ = nullptr;
-    }
-  }
-
-  bool EnsureGamepad() {
-    if (gamepad_ && SDL_GamepadConnected(gamepad_)) {
-      return true;
-    }
-    CloseGamepad();
-
-    int count = 0;
-    SDL_JoystickID* gamepads = SDL_GetGamepads(&count);
-    if (!gamepads || count <= 0) {
-      if (gamepads) {
-        SDL_free(gamepads);
-      }
-      return false;
-    }
-
-    gamepad_ = SDL_OpenGamepad(gamepads[0]);
-    SDL_free(gamepads);
-    if (!gamepad_) {
-      return false;
-    }
-
-    const char* name = SDL_GetGamepadName(gamepad_);
-    AppendLog(std::string("Gamepad connected: ") +
-              (name ? name : "unknown"));
-    return true;
-  }
-
-  bool IsGamepadButtonDown(SDL_GamepadButton button) const {
-    return gamepad_ && SDL_GetGamepadButton(gamepad_, button);
-  }
-
-  void UpdateVisionInputFromGamepad() {
-    if (!EnsureGamepad()) {
-      last_gamepad_x_down_ = false;
-      last_gamepad_b_down_ = false;
-      return;
-    }
-
-    const bool yolo_toggle =
-        IsGamepadButtonDown(SDL_GAMEPAD_BUTTON_WEST);
-    const bool toggle_2d =
-        IsGamepadButtonDown(SDL_GAMEPAD_BUTTON_EAST);
-    if (yolo_toggle && !last_gamepad_x_down_) {
-      ToggleYolo();
-    }
-    last_gamepad_x_down_ = yolo_toggle;
-    if (toggle_2d && !last_gamepad_b_down_) {
-      Toggle2DView();
-    }
-    last_gamepad_b_down_ = toggle_2d;
-  }
-
-  void ResetYoloStatus() {
-    yolo_status_known_ = false;
-    yolo_toggle_pending_ = false;
-    yolo_toggle_queued_ = false;
-    last_yolo_status_query_ms_ = 0;
-  }
-
-  void ToggleYolo() {
-    const RtcSessionId target = yolo_targets_.selected_target();
-    if (target == 0) {
-      AppendLog("YOLO toggle skipped: select an edge session");
-      return;
-    }
-    if (yolo_toggle_pending_) {
-      AppendLog("YOLO toggle skipped: waiting for edge response");
-      return;
-    }
-    if (!yolo_status_known_) {
-      AppendLog("YOLO toggle waiting for edge status");
-      yolo_toggle_queued_.store(true);
-      MaybeQueryYoloStatus(SteadyTimeMs(), true);
-      return;
-    }
-    const bool target_enabled = !yolo_enabled_;
-    if (SendYoloControl(target, vts_rtc::vision::YoloControlType::SetEnabled,
-                        target_enabled)) {
-      yolo_toggle_pending_ = true;
-      if (!target_enabled) {
-        yolo_enabled_ = false;
-        ClearVisionDetectionOverlays();
-      }
-      AppendLog(std::string("YOLO toggle requested: ") +
-                (target_enabled ? "on" : "off"));
-    }
-  }
-
-  void Toggle2DView() {
-    render_2d_view_ = !render_2d_view_;
-    AppendLog(render_2d_view_
-                  ? "Video view switched to 2D using left camera"
-                  : "Video view switched to stereo");
-  }
-
-  bool SendYoloControl(RtcSessionId target,
-                       vts_rtc::vision::YoloControlType type,
-                       bool enabled) {
-    if (target == 0 || target != yolo_targets_.selected_target()) {
-      AppendLog("YOLO control skipped: edge session changed");
-      return false;
-    }
-    const auto encoded = vts_rtc::vision::EncodeYoloControl(
-        yolo_control_seq_++, type, enabled);
-    if (!encoded) {
-      AppendLog(std::string("YOLO control encode failed: ") +
-                encoded.error_message);
-      return false;
-    }
-    const RtcErrorCode code = RtcSendData(
-        target, vts_rtc::vision::kYoloControlChannelLabel,
-        reinterpret_cast<const char*>(encoded.payload.data()),
-        encoded.payload.size());
-    if (code != RtcErrorCode::OK) {
-      AppendLogWithCode("RtcSendData(vision.yolo_control.v1)", code);
-      return false;
-    }
-    return true;
-  }
-
-  void MaybeQueryYoloStatus(uint64_t now_ms, bool force = false) {
-    if (yolo_status_known_ ||
-        (!force && now_ms - last_yolo_status_query_ms_ <
-                       kYoloStatusRetryMs)) {
-      return;
-    }
-    const RtcSessionId target = yolo_targets_.selected_target();
-    if (target == 0) {
-      return;
-    }
-    last_yolo_status_query_ms_ = now_ms;
-    if (!SendYoloControl(target, vts_rtc::vision::YoloControlType::QueryStatus,
-                         false)) {
-      return;
-    }
-    AppendLog("YOLO status query sent");
   }
 
   bool IsFrameVisible(const VideoFrameView& frame) const {
@@ -1412,28 +1138,21 @@ class RtcConsoleApp {
     ImGui::BeginDisabled(!stereo_gpu_renderer_.available());
     if (ImGui::Button("Left White")) {
       render_lr_pixel_interleave_ = true;
-      render_2d_view_ = false;
       stereo_test_pattern_ = rtc_console::StereoTestPattern::kLeftWhite;
     }
     ImGui::SameLine();
     if (ImGui::Button("Right White")) {
       render_lr_pixel_interleave_ = true;
-      render_2d_view_ = false;
       stereo_test_pattern_ = rtc_console::StereoTestPattern::kRightWhite;
     }
     ImGui::SameLine();
     if (ImGui::Button("Grid Test")) {
       render_lr_pixel_interleave_ = true;
-      render_2d_view_ = false;
       stereo_test_pattern_ = rtc_console::StereoTestPattern::kGrid;
     }
     ImGui::EndDisabled();
     ImGui::SameLine();
-    ImGui::TextDisabled(render_2d_view_
-                            ? "View: 2D (left camera duplicated)"
-                            : "View: Stereo");
-    ImGui::SameLine();
-    ImGui::TextDisabled("| Double-click a frame for full screen");
+    ImGui::TextDisabled("Double-click a frame for full screen");
     if (ui_window_) {
       ImGui::TextDisabled("Framebuffer: %d x %d | GPU stereo: %s",
                           ui_window_->framebuffer_width(),
@@ -1647,8 +1366,7 @@ class RtcConsoleApp {
     }
 
     const bool gpu_stereo =
-        render_lr_pixel_interleave_ && !render_2d_view_ &&
-        stereo_gpu_renderer_.available();
+        render_lr_pixel_interleave_ && stereo_gpu_renderer_.available();
     UpdateTextureFromFrame(frame, render_width_pixels, render_height_pixels,
                            gpu_stereo);
 
@@ -1681,8 +1399,7 @@ class RtcConsoleApp {
     }
     if (stereo_test_pattern_ == rtc_console::StereoTestPattern::kNormal) {
       DrawVisionDetectionOverlay(frame, image_min, image_max, draw_list,
-                                 tex_it->second.uploaded_with_lr_interleave,
-                                 tex_it->second.uploaded_as_2d);
+                                 tex_it->second.uploaded_with_lr_interleave);
     }
     draw_list->PopClipRect();
     draw_list->AddRect(box_min, box_max,
@@ -2009,8 +1726,7 @@ class RtcConsoleApp {
                                   const ImVec2& image_min,
                                   const ImVec2& image_max,
                                   ImDrawList* draw_list,
-                                  bool interleaved_overlay,
-                                  bool duplicated_left) {
+                                  bool interleaved_overlay) {
     if (!draw_list) {
       return;
     }
@@ -2079,28 +1795,6 @@ class RtcConsoleApp {
                              box_color, label_bg, label, true, column_phase);
         }
       } else {
-        if (duplicated_left) {
-          NormalizedRect left_eye_rect;
-          if (!MapSideBySideRectToInterleavedEye(source_rect, true,
-                                                 &left_eye_rect)) {
-            continue;
-          }
-          for (int copy = 0; copy < 2; ++copy) {
-            NormalizedRect display_rect = left_eye_rect;
-            display_rect.left = left_eye_rect.left * 0.5f + copy * 0.5f;
-            display_rect.right = left_eye_rect.right * 0.5f + copy * 0.5f;
-            ImVec2 rect_min;
-            ImVec2 rect_max;
-            if (!NormalizedRectInImage(display_rect, image_min, image_max,
-                                       &rect_min, &rect_max)) {
-              continue;
-            }
-            draw_list->AddRect(rect_min, rect_max, box_color, 0.0f, 0, 2.0f);
-            DrawDetectionLabel(draw_list, image_min, image_max, rect_min,
-                               box_color, label_bg, label, false, 0);
-          }
-          continue;
-        }
         ImVec2 rect_min;
         ImVec2 rect_max;
         if (!NormalizedRectInImage(source_rect, image_min, image_max, &rect_min,
@@ -2270,19 +1964,13 @@ class RtcConsoleApp {
       texture_view.height = 0;
       texture_view.uploaded_frame_seq = 0;
       texture_view.uploaded_with_lr_interleave = false;
-      texture_view.uploaded_as_2d = false;
     }
 
     const unsigned char* upload_data = frame.buffer.data();
     bool uploaded_with_lr_interleave = gpu_stereo;
-    bool uploaded_as_2d = false;
     int upload_width = static_cast<int>(frame.width);
     int upload_height = static_cast<int>(frame.height);
-    if (render_2d_view_ &&
-        DuplicateLeftEyeAcrossFrame(frame, &texture_view.remapped_buffer)) {
-      upload_data = texture_view.remapped_buffer.data();
-      uploaded_as_2d = true;
-    } else if (render_lr_pixel_interleave_ && !gpu_stereo &&
+    if (render_lr_pixel_interleave_ && !gpu_stereo &&
         render_width_pixels > 0 && render_height_pixels > 0 &&
         RasterizeFrameToRenderedHorizontalInterleave(
             frame, static_cast<size_t>(render_width_pixels),
@@ -2296,7 +1984,6 @@ class RtcConsoleApp {
 
     if (texture_view.uploaded_frame_seq == frame.frame_seq &&
         texture_view.uploaded_with_lr_interleave == uploaded_with_lr_interleave &&
-        texture_view.uploaded_as_2d == uploaded_as_2d &&
         texture_view.width == upload_width && texture_view.height == upload_height) {
       return;
     }
@@ -2320,7 +2007,6 @@ class RtcConsoleApp {
     glBindTexture(GL_TEXTURE_2D, 0);
     texture_view.uploaded_frame_seq = frame.frame_seq;
     texture_view.uploaded_with_lr_interleave = uploaded_with_lr_interleave;
-    texture_view.uploaded_as_2d = uploaded_as_2d;
   }
 
   void ReleaseVideoTextures() {
@@ -2444,16 +2130,6 @@ class RtcConsoleApp {
     oss << action << ": " << RtcErrorMessage(code) << " (" << static_cast<int>(code)
         << ")";
     AppendLog(oss.str());
-  }
-
-  void ApplyPendingUiActions() {
-    if (pending_reset_session_state_.exchange(false)) {
-      ResetSessionStateOnUi();
-    }
-    const RtcSessionId target = yolo_targets_.SelectFirstReadyTarget();
-    if (target != 0 || yolo_targets_.selected_target() == 0) {
-      ResetYoloStatus();
-    }
   }
 
   void RequestSessionStateReset() { pending_reset_session_state_.store(true); }
@@ -2716,12 +2392,8 @@ class RtcConsoleApp {
     oss << "P2P: session=" << sessionid << " state=" << P2PStateText(state);
     instance_->AppendLog(oss.str());
 
-    if (state == RtcP2PState::P2PConnected) {
-      instance_->yolo_targets_.SetP2PConnected(sessionid, true);
-    }
     if (state == RtcP2PState::P2PDisconnected || state == RtcP2PState::P2PClosed ||
         state == RtcP2PState::P2PFailed) {
-      instance_->yolo_targets_.SetP2PConnected(sessionid, false);
       instance_->RequestSessionStateReset();
     }
   }
@@ -2735,12 +2407,6 @@ class RtcConsoleApp {
     oss << "DataChannel: session=" << sessionid << " label="
         << (label ? label : "") << " state=" << static_cast<int>(state);
     instance_->AppendLog(oss.str());
-
-    if (label &&
-        std::strcmp(label, vts_rtc::vision::kYoloControlChannelLabel) == 0) {
-      instance_->yolo_targets_.SetChannelOpen(
-          sessionid, state == RtcDataChannelState::DataChannelOpen);
-    }
   }
 
   static void OnServerConnectionState(RtcServerConnectionState state) {
@@ -2766,11 +2432,6 @@ class RtcConsoleApp {
       instance_->HandleVisionDetectionMessage(remote_sessionid, msg, msg_size);
       return;
     }
-    if (label &&
-        std::strcmp(label, vts_rtc::vision::kYoloControlChannelLabel) == 0) {
-      instance_->HandleYoloControlMessage(remote_sessionid, msg, msg_size);
-      return;
-    }
 
     std::ostringstream oss;
     oss << "Recv msg from " << remote_sessionid << " [" << (label ? label : "")
@@ -2782,65 +2443,10 @@ class RtcConsoleApp {
     instance_->AppendLog(oss.str());
   }
 
-  void HandleYoloControlMessage(RtcSessionId remote_sessionid,
-                                const char* msg,
-                                size_t msg_size) {
-    if (remote_sessionid == 0 ||
-        remote_sessionid != yolo_targets_.selected_target()) {
-      return;
-    }
-    const auto decoded = vts_rtc::vision::DecodeYoloControl(
-        reinterpret_cast<const uint8_t*>(msg), msg_size);
-    if (!decoded) {
-      AppendLog(std::string("YOLO control decode failed from ") +
-                std::to_string(remote_sessionid) + ": " +
-                decoded.error_message);
-      yolo_toggle_pending_ = false;
-      return;
-    }
-    if (decoded.envelope.type != vts_rtc::vision::YoloControlType::Status &&
-        decoded.envelope.type !=
-            vts_rtc::vision::YoloControlType::Rejected) {
-      return;
-    }
-    yolo_enabled_ = decoded.envelope.enabled;
-    yolo_status_known_ = true;
-    yolo_toggle_pending_ = false;
-    if (!decoded.envelope.enabled) {
-      ClearVisionDetectionOverlays();
-    }
-    AppendLog(std::string("YOLO status: ") +
-              (yolo_enabled_ ? "on" : "off") +
-              (decoded.envelope.type ==
-                       vts_rtc::vision::YoloControlType::Rejected
-                   ? " (rejected)"
-                   : ""));
-    if (decoded.envelope.type == vts_rtc::vision::YoloControlType::Status &&
-        yolo_toggle_queued_.exchange(false)) {
-      const bool requested_state = !yolo_enabled_.load();
-      if (SendYoloControl(remote_sessionid,
-                          vts_rtc::vision::YoloControlType::SetEnabled,
-                          requested_state)) {
-        yolo_toggle_pending_ = true;
-        AppendLog(std::string("YOLO queued toggle sent: ") +
-                  (requested_state ? "on" : "off"));
-      }
-    } else if (decoded.envelope.type ==
-                   vts_rtc::vision::YoloControlType::Rejected) {
-      yolo_toggle_queued_ = false;
-    }
-  }
-
-  void ClearVisionDetectionOverlays() {
-    std::lock_guard<std::mutex> lock(vision_detection_mutex_);
-    vision_detections_by_source_.clear();
-  }
-
   void HandleVisionDetectionMessage(RtcSessionId remote_sessionid,
                                     const char* msg,
                                     size_t msg_size) {
-    if (!msg || msg_size == 0 ||
-        (yolo_status_known_ && !yolo_enabled_)) {
+    if (!msg || msg_size == 0) {
       return;
     }
 
@@ -3004,7 +2610,6 @@ class RtcConsoleApp {
   std::atomic<uint64_t> remote_audio_frames_{0};
   std::atomic<uint64_t> remote_video_frame_seq_{0};
   std::atomic<bool> pending_reset_session_state_{false};
-  rtc_console::YoloTargets yolo_targets_;
   RtcAudioPlayer remote_audio_player_;
   SDLOpenGLWindow* ui_window_ = nullptr;
 
@@ -3015,15 +2620,6 @@ class RtcConsoleApp {
   bool show_eventlog_ = false;
   bool focus_netstats_hint_ = false;
   bool focus_eventlog_hint_ = false;
-  bool last_gamepad_x_down_ = false;
-  bool last_gamepad_b_down_ = false;
-  std::atomic<bool> yolo_enabled_{false};
-  std::atomic<bool> yolo_status_known_{false};
-  std::atomic<bool> yolo_toggle_pending_{false};
-  std::atomic<bool> yolo_toggle_queued_{false};
-  std::atomic<uint64_t> yolo_control_seq_{1};
-  uint64_t last_yolo_status_query_ms_ = 0;
-  SDL_Gamepad* gamepad_ = nullptr;
 
   std::mutex stats_mutex_;
   std::map<std::string, NetStatsView> net_stats_;
@@ -3038,7 +2634,6 @@ class RtcConsoleApp {
   bool render_lr_pixel_interleave_ = true;
   rtc_console::StereoTestPattern stereo_test_pattern_ =
       rtc_console::StereoTestPattern::kNormal;
-  bool render_2d_view_ = false;
   float panel_left_ = kPanelLeft;
   float panel_width_ = kMainWindowWidth - kPanelLeft * 2.0f;
   float control_panel_top_ = kPanelTop;
