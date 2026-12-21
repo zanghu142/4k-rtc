@@ -68,9 +68,10 @@
 
 ## 生成、构建与测试
 
-修改 schema 后重新生成 nanopb 源文件：
+修改 schema 后，按[协议目录说明](../client/protocols/README.md)准备生成环境，再重新生成 nanopb 源文件。
 
 ```powershell
+xmake f -y --enable_nanopb_generator=y
 python tools/generate_nanopb.py --protocol vehicle
 ```
 

@@ -57,7 +57,7 @@ def find_generator():
             candidates.extend(root.glob("*/bin/nanopb_generator.py"))
     if not candidates:
         raise RuntimeError(
-            "未找到 nanopb_generator.py，请先运行 xmake require -y，"
+            "未找到 nanopb_generator.py，请先运行 xmake f -y --enable_nanopb_generator=y，"
             "或设置 NANOPB_GENERATOR"
         )
     return max(candidates, key=lambda path: path.stat().st_mtime)

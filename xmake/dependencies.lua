@@ -1,7 +1,10 @@
 add_requires("imgui v1.92.6", {configs = {opengl3 = true, sdl3 = true}})
 add_requires("asio 1.32.0")
 add_requires("spdlog 1.14.1")
-add_requires("nanopb 0.4.9", {configs = {generator = true}})
+add_requires("nanopb 0.4.9", {
+    build = vtsrtc_on_windows(),
+    configs = {generator = has_config("enable_nanopb_generator")}
+})
 add_requires("nlohmann_json 3.12.0")
 add_requires("openssl 1.1.1-h")
 

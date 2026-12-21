@@ -93,22 +93,12 @@ meaning of an existing field.
 
 ## Generation
 
-Prefer importing nanopb through xmake:
-
-```lua
-add_requires("nanopb 0.4.9", {configs = {generator = true}})
-
-target("your_target")
-    add_packages("nanopb")
-```
-
-The `generator = true` config enables the nanopb code generator package
-environment. Runtime-only users can omit that config.
-
-Generate C sources through the repository wrapper. It locates nanopb 0.4.9 from
-the xmake package and keeps output deterministic across platforms:
+Normal builds use the checked-in C sources and the nanopb 0.4.9 runtime.
+To regenerate or verify them, install the [generator prerequisites](../client/protocols/README.md)
+and enable the generator in xmake.
 
 ```bash
+xmake f -y --enable_nanopb_generator=y
 python tools/generate_nanopb.py --protocol vision
 python tools/generate_nanopb.py --protocol vision --check
 ```

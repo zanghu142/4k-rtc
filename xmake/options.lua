@@ -1,3 +1,9 @@
+option("enable_nanopb_generator")
+    set_default(false)
+    set_showmenu(true)
+    set_description("Install the nanopb generator for protocol schema updates")
+option_end()
+
 option("use_default_jetson_encoder")
     set_default(false)
     set_showmenu(true)

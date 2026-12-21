@@ -26,9 +26,14 @@ src/                   codec 实现
 tests/                 协议测试（存在时）
 ```
 
-禁止手工修改 `generated/`。修改 schema 后必须使用 nanopb 0.4.9 重新生成并提交对应的 `.pb.h` 与 `.pb.c`：
+普通构建直接编译仓库中的 `generated/` 文件，默认只安装 nanopb 0.4.9 运行库。禁止手工修改生成文件。
+
+修改 schema 或校验生成文件时，先确保 `python` 指向可用的 Python 3，已安装 Python 包 `protobuf`，并且可以运行 `protoc` 或已安装 `grpcio-tools`。在仓库根目录启用生成器后运行以下命令，修改 schema 后须提交对应的 `.pb.h` 与 `.pb.c`。
 
 ```sh
+xmake f -y --enable_nanopb_generator=y
 python tools/generate_nanopb.py
 python tools/generate_nanopb.py --check
 ```
+
+仅校验时跳过不带 `--check` 的命令。xmake 会保留该选项，可运行 `xmake f -y --enable_nanopb_generator=n` 恢复默认配置。
