@@ -1,5 +1,6 @@
 #include "c_rtc.h"
 #include "rtc_console_options.h"
+#include "stereo_diagnostics.h"
 #include "stereo_display_geometry.h"
 #include "stereo_gpu_renderer.h"
 #include "rtc_vision/vision_detection_codec.h"
@@ -101,6 +102,15 @@ struct VideoTextureView {
   uint64_t uploaded_frame_seq = 0;
   bool uploaded_with_lr_interleave = false;
   std::vector<unsigned char> remapped_buffer;
+};
+
+struct StereoCheck {
+  std::shared_ptr<VideoFrameView> frame;
+  rtc_console::StereoTestPattern pattern = rtc_console::StereoTestPattern::kNormal;
+  rtc_console::StereoMeasurement measurement;
+  bool capture = false;
+  int width = 0, height = 0;
+  std::string saved;
 };
 
 struct VisionDetectionOverlayView {
@@ -531,7 +541,8 @@ class SDLOpenGLWindow {
     SDL_GL_SetAttribute(SDL_GL_STENCIL_SIZE, 8);
 
     window_ = SDL_CreateWindow(title, width, height,
-                               SDL_WINDOW_OPENGL | SDL_WINDOW_RESIZABLE);
+                               SDL_WINDOW_OPENGL | SDL_WINDOW_RESIZABLE |
+                                   SDL_WINDOW_HIGH_PIXEL_DENSITY);
     if (!window_) {
       SDL_Quit();
       initialized_ = false;
@@ -632,6 +643,43 @@ class SDLOpenGLWindow {
   SDL_Window* window() const { return window_; }
   SDL_GLContext gl_context() const { return gl_context_; }
 
+  std::string SignalSize() const {
+#if defined(_WIN32)
+    const auto display = SDL_GetDisplayForWindow(window_);
+    const auto props = SDL_GetDisplayProperties(display);
+    const auto monitor = static_cast<HMONITOR>(SDL_GetPointerProperty(
+        props, SDL_PROP_DISPLAY_WINDOWS_HMONITOR_POINTER, nullptr));
+    MONITORINFOEXW info = {};
+    info.cbSize = sizeof(info);
+    UINT32 paths = 0, modes = 0;
+    if (!monitor || !GetMonitorInfoW(monitor, &info) ||
+        GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &paths, &modes) !=
+            ERROR_SUCCESS) return {};
+    std::vector<DISPLAYCONFIG_PATH_INFO> active(paths);
+    std::vector<DISPLAYCONFIG_MODE_INFO> settings(modes);
+    if (QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &paths, active.data(), &modes,
+                           settings.data(), nullptr) != ERROR_SUCCESS) return {};
+    for (UINT32 i = 0; i < paths; ++i) {
+      const auto& path = active[i];
+      DISPLAYCONFIG_SOURCE_DEVICE_NAME name = {};
+      name.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
+      name.header.size = sizeof(name);
+      name.header.adapterId = path.sourceInfo.adapterId;
+      name.header.id = path.sourceInfo.id;
+      if (DisplayConfigGetDeviceInfo(&name.header) != ERROR_SUCCESS ||
+          lstrcmpiW(info.szDevice, name.viewGdiDeviceName) != 0) continue;
+      const UINT32 index = path.targetInfo.modeInfoIdx;
+      if (index >= modes || settings[index].infoType !=
+                                DISPLAYCONFIG_MODE_INFO_TYPE_TARGET) continue;
+      const auto& size = settings[index].targetMode.targetVideoSignalInfo.activeSize;
+      if (size.cx && size.cy) {
+        return std::to_string(size.cx) + "x" + std::to_string(size.cy);
+      }
+    }
+#endif
+    return {};
+  }
+
  private:
   SDL_Window* window_ = nullptr;
   SDL_GLContext gl_context_ = nullptr;
@@ -662,6 +710,7 @@ class RtcConsoleApp {
     ResolveAssetPaths();
     const rtc_console::AppConfig config =
         rtc_console::LoadConfig(rtc_cfg_path_);
+    panel_config_ = config;
     if (!options_.room_id_from_command_line) {
       options_.room_id = config.room_id;
       std::snprintf(open_room_id_, sizeof(open_room_id_), "%s",
@@ -750,6 +799,16 @@ class RtcConsoleApp {
       glClearColor(0.10f, 0.11f, 0.14f, 1.0f);
       glClear(GL_COLOR_BUFFER_BIT);
       ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
+      if (stereo_check_.capture) {
+        auto& check = stereo_check_;
+        std::vector<unsigned char> pixels(
+            static_cast<size_t>(check.width) * check.height * 4);
+        glReadPixels(0, 0, check.width, check.height, GL_RGBA,
+                     GL_UNSIGNED_BYTE, pixels.data());
+        check.measurement = rtc_console::MeasureStereo(
+            pixels, check.width, check.height);
+        check.capture = false;
+      }
       window.SwapBuffers();
 
       std::this_thread::sleep_for(std::chrono::milliseconds(1));
@@ -949,7 +1008,7 @@ class RtcConsoleApp {
       ToggleWindowFullscreen();
     }
     DrawControlPanel();
-    DrawVideoPanel();
+    if (!stereo_check_.frame) DrawVideoPanel();
     if (show_netstats_) {
       DrawNetStatsHint();
     }
@@ -1164,7 +1223,9 @@ class RtcConsoleApp {
     }
     ImGui::EndDisabled();
     ImGui::SameLine();
-    ImGui::TextDisabled("Double-click a frame for full screen");
+    ImGui::TextDisabled(Rectifying() && render_lr_pixel_interleave_
+                            ? "Double-click for full screen | F8: stereo check"
+                            : "Double-click a frame for full screen");
     if (ui_window_) {
       ImGui::TextDisabled("Framebuffer: %d x %d | GPU stereo: %s",
                           ui_window_->framebuffer_width(),
@@ -1378,6 +1439,10 @@ class RtcConsoleApp {
           std::lround((box_max.y - display_pos.y) * fb_scale_y));
       rtc_console::StereoDisplayRect target{
           area_x, area_y, area_max_x - area_x, area_max_y - area_y};
+      if (fullscreen_mode && rectify && render_lr_pixel_interleave_) {
+        // 全屏交错以实际帧缓冲为准，避免逻辑尺寸换算造成一列偏移。
+        target = {0, 0, ui_window_->framebuffer_width(), ui_window_->framebuffer_height()};
+      }
       if (!rectify) {
         target = rtc_console::FitStereoDisplayRect(
             area_x, area_y, target.width, target.height,
@@ -1408,8 +1473,22 @@ class RtcConsoleApp {
         const double aspect = static_cast<double>(render_width_pixels) /
                               render_height_pixels /
                               (render_lr_pixel_interleave_ ? 1.0 : 2.0);
-        if (fullscreen_aspect_ != aspect) {
+        const bool panel = panel_config_.stereo_panel && render_lr_pixel_interleave_ &&
+                           render_width_pixels == 2236 && render_height_pixels == 1204;
+        if (fullscreen_aspect_ != aspect || panel != panel_active_) {
           fullscreen_view_ = calibration_.Fill(aspect);
+          panel_active_ = panel;
+          if (panel) {
+            // 裁切会改变单位焦平面比例，迭代一次使补偿值仍对应物理像素。
+            for (int i = 0; i < 4; ++i) {
+              const auto alignment = rtc_console::StereoAlignment::FromPixels(
+                  fullscreen_view_,
+                  align_vertical_ ? panel_config_.vertical_center_px : 0,
+                  align_vertical_ ? panel_config_.vertical_rise_px : 0,
+                  near_mode_ ? panel_config_.near_disparity_px : 0);
+              fullscreen_view_ = calibration_.Fill(aspect, alignment);
+            }
+          }
           fullscreen_aspect_ = aspect;
         }
         view = fullscreen_view_;
@@ -1442,11 +1521,18 @@ class RtcConsoleApp {
           draw_list, tex_it->second.texture, static_cast<int>(frame.width),
           static_cast<int>(frame.height), image_min, image_max,
           ui_window_->framebuffer_width(), ui_window_->framebuffer_height(),
-          display_pos, framebuffer_scale, stereo_test_pattern_,
+          display_pos, framebuffer_scale,
+          fullscreen_mode && stereo_check_.frame ? stereo_check_.pattern
+                                                  : stereo_test_pattern_,
           render_lr_pixel_interleave_, rectify ? &calibration_ : nullptr, view);
     } else {
       draw_list->AddImage((ImTextureID)(intptr_t)tex_it->second.texture,
                           image_min, image_max, ImVec2(0, 0), ImVec2(1, 1));
+    }
+    if (fullscreen_mode && stereo_check_.frame) {
+      // 测量帧中不绘制文字和检测框，避免它们产生虚假的零视差特征。
+      draw_list->PopClipRect();
+      return;
     }
     if (stereo_test_pattern_ == rtc_console::StereoTestPattern::kNormal) {
       DrawVisionDetectionOverlay(frame, image_min, image_max, draw_list,
@@ -1473,6 +1559,14 @@ class RtcConsoleApp {
                     "   Source cropped: %.2f%%  (L %.2f%% / R %.2f%%)",
                     view.average_loss(), view.loss[0], view.loss[1]);
       title << loss;
+      if (render_lr_pixel_interleave_ && panel_config_.stereo_panel) {
+        title << "   Output " << render_width_pixels << "x" << render_height_pixels;
+        if (!panel_active_) title << " (expected 2236x1204)";
+#if defined(_WIN32)
+        title << "   Signal " << (signal_size_.empty() ? "unknown" : signal_size_);
+        if (!signal_size_.empty() && signal_size_ != "2236x1204") title << " (check scaling)";
+#endif
+      }
     }
     const std::string title_text = title.str();
     const float overlay_height = ImGui::GetTextLineHeight() + kVideoOverlayPadding * 2.0f;
@@ -1862,8 +1956,9 @@ class RtcConsoleApp {
                                    camera.ToRectified({x, eye_rect.bottom}),
                                    camera.ToRectified({eye_rect.left, y}),
                                    camera.ToRectified({eye_rect.right, y})}) {
-                const float u = static_cast<float>((p.x - view->left) / view->width);
-                const float v = static_cast<float>((p.y - view->top) / view->height);
+                const auto displayed = view->DisplayRay(p, eye);
+                const float u = static_cast<float>((displayed.x - view->left) / view->width);
+                const float v = static_cast<float>((displayed.y - view->top) / view->height);
                 bounds.left = std::min(bounds.left, u);
                 bounds.right = std::max(bounds.right, u);
                 bounds.top = std::min(bounds.top, v);
@@ -1908,6 +2003,70 @@ class RtcConsoleApp {
                            label_bg, label, false, 0);
       }
     }
+  }
+
+  void SaveStereoSource() {
+    auto& check = stereo_check_;
+    auto& frame = *check.frame;
+    const char* base = SDL_GetBasePath();
+    check.saved = "Save failed - check folder permissions";
+    if (!base) return;
+    const auto stamp = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+    std::string name = "stereo-" + std::to_string(stamp);
+#if SDL_VERSION_ATLEAST(3, 4, 0)
+    name += ".png";
+#else
+    name += ".bmp";
+#endif
+    const std::string path = JoinPath(base, name);
+    if (SDL_GetPathInfo(path.c_str(), nullptr)) return;
+    SDL_Surface* surface = SDL_CreateSurfaceFrom(
+        static_cast<int>(frame.width), static_cast<int>(frame.height),
+        SDL_PIXELFORMAT_ARGB32, frame.buffer.data(),
+        static_cast<int>(frame.width * 4));
+    if (!surface) return;
+#if SDL_VERSION_ATLEAST(3, 4, 0)
+    const bool saved = SDL_SavePNG(surface, path.c_str());
+#else
+    const bool saved = SDL_SaveBMP(surface, path.c_str());
+#endif
+    SDL_DestroySurface(surface);
+    if (saved) {
+      check.saved = "Saved next to executable: " + name;
+      AppendLog("Saved stereo source: " + path);
+    }
+  }
+
+  void DrawStereoCheck(const ImGuiViewport& viewport) {
+    const auto& check = stereo_check_;
+    const auto& m = check.measurement;
+    using Pattern = rtc_console::StereoTestPattern;
+    const char* mode = check.pattern == Pattern::kBothLeft ? "Both left" :
+                       check.pattern == Pattern::kBothRight ? "Both right" : "Stereo";
+    char summary[200];
+    if (m.reliable()) {
+      std::snprintf(summary, sizeof(summary),
+                    "L-R median: X %+.1f px   Y %+.2f px   |Y| P90 %.2f px   %d matches",
+                    m.median_dx, m.median_dy, m.p90_abs_dy, m.matches);
+    } else {
+      std::snprintf(summary, sizeof(summary),
+                    "Inconclusive (%d matches). Try a textured, stationary scene.",
+                    m.matches);
+    }
+    std::string text = std::string("FROZEN  /  ") + mode + "  /  " +
+        std::to_string(check.width) + " x " + std::to_string(check.height) +
+        "\n" + summary +
+        "\n1 Stereo   2 Both left   3 Both right   S Save source   F8 Resume   Esc Exit";
+    if (panel_active_) text += "\n" + PanelHint();
+    if (!check.saved.empty()) text += "\n" + check.saved;
+    const ImVec2 size = ImGui::CalcTextSize(text.c_str());
+    const ImVec2 pos(viewport.Pos.x + 12, viewport.Pos.y + 12);
+    ImDrawList* list = ImGui::GetWindowDrawList();
+    list->AddRectFilled(pos, ImVec2(pos.x + size.x + 24, pos.y + size.y + 20),
+                        IM_COL32(12, 18, 27, 235), 6);
+    list->AddText(ImVec2(pos.x + 12, pos.y + 10),
+                  IM_COL32(255, 221, 130, 255), text.c_str());
   }
 
   void DrawFullscreenVideoOverlay() {
@@ -1955,34 +2114,105 @@ class RtcConsoleApp {
     ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 0.0f);
     ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
     if (ImGui::Begin("##VideoFullscreenOverlay", nullptr, window_flags)) {
+      auto& check = stereo_check_;
+      const int width = ui_window_->framebuffer_width();
+      const int height = ui_window_->framebuffer_height();
+      const bool panel = panel_config_.stereo_panel && Rectifying() &&
+                         render_lr_pixel_interleave_ && width == 2236 && height == 1204;
+      if (panel_config_.stereo_panel && (width != signal_width_ ||
+          height != signal_height_ || focus_signal_check_)) {
+        signal_size_ = ui_window_->SignalSize();
+        signal_width_ = width;
+        signal_height_ = height;
+        focus_signal_check_ = false;
+      }
+      const bool can_check = Rectifying() && render_lr_pixel_interleave_ &&
+          width >= 128 && height >= 96 && width <= 16384 && height <= 16384 &&
+          frame->dimension == 4 && frame->width % 2 == 0 &&
+          frame->buffer.size() >= frame->width * frame->height * 4;
+      if (check.frame && (!can_check || width != check.width ||
+                          height != check.height)) {
+        check = {};
+      }
+      if (can_check && ImGui::IsKeyPressed(ImGuiKey_F8, false)) {
+        if (check.frame) {
+          check = {};
+        } else {
+          check.frame = frame;
+          check.width = width;
+          check.height = height;
+          check.capture = true;
+        }
+      }
+      if (panel) {
+        const bool vertical = ImGui::IsKeyPressed(ImGuiKey_F6, false);
+        const bool near_toggle = ImGui::IsKeyPressed(ImGuiKey_F7, false);
+        if (vertical || near_toggle) {
+          if (vertical) align_vertical_ = !align_vertical_;
+          if (near_toggle) near_mode_ = !near_mode_;
+          fullscreen_aspect_ = 0;
+          if (check.frame) {
+            check.pattern = rtc_console::StereoTestPattern::kNormal;
+            check.capture = true;
+          }
+        }
+      }
+      if (check.frame) {
+        frame = check.frame;
+        if (!check.capture) {
+          using Pattern = rtc_console::StereoTestPattern;
+          if (ImGui::IsKeyPressed(ImGuiKey_1)) check.pattern = Pattern::kNormal;
+          if (ImGui::IsKeyPressed(ImGuiKey_2)) check.pattern = Pattern::kBothLeft;
+          if (ImGui::IsKeyPressed(ImGuiKey_3)) check.pattern = Pattern::kBothRight;
+          if (ImGui::IsKeyPressed(ImGuiKey_S, false)) SaveStereoSource();
+        }
+      }
       DrawVideoFrameBox(*frame, ImGui::GetContentRegionAvail(), true);
 
-      ImDrawList* draw_list = ImGui::GetWindowDrawList();
-      const char* exit_text = "Esc: exit full screen";
-      const ImVec2 exit_size = ImGui::CalcTextSize(exit_text);
-      const float label_padding = 8.0f;
-      const ImVec2 overlay_origin = viewport->Pos;
-      const ImVec2 top_right(
-          overlay_origin.x + viewport->Size.x - kFullscreenOverlayPadding -
-              exit_size.x,
-          overlay_origin.y + kFullscreenOverlayPadding);
-      const ImVec2 exit_min(top_right.x - label_padding, top_right.y - label_padding);
-      const ImVec2 exit_max(top_right.x + exit_size.x + label_padding,
-                            top_right.y + exit_size.y + label_padding);
-      draw_list->AddRectFilled(exit_min, exit_max, IM_COL32(0, 0, 0, 170), 6.0f);
-      draw_list->AddText(top_right, IM_COL32(235, 235, 235, 255), exit_text);
+      if (check.frame) {
+        if (!check.capture) DrawStereoCheck(*viewport);
+      } else {
+        DrawFullscreenHint(*viewport, can_check);
+      }
     }
     ImGui::End();
     ImGui::PopStyleVar(3);
   }
 
+  void DrawFullscreenHint(const ImGuiViewport& viewport, bool can_check) {
+    ImDrawList* draw_list = ImGui::GetWindowDrawList();
+    std::string hint;
+    if (can_check && panel_active_) hint = PanelHint() + "   ";
+    hint += can_check ? "F8: stereo check   Esc: exit" : "Esc: exit full screen";
+    const char* exit_text = hint.c_str();
+    const ImVec2 exit_size = ImGui::CalcTextSize(exit_text);
+    const float label_padding = 8.0f;
+    const ImVec2 overlay_origin = viewport.Pos;
+    const ImVec2 top_right(
+        overlay_origin.x + viewport.Size.x - kFullscreenOverlayPadding -
+            exit_size.x,
+        overlay_origin.y + kFullscreenOverlayPadding);
+    const ImVec2 exit_min(top_right.x - label_padding, top_right.y - label_padding);
+    const ImVec2 exit_max(top_right.x + exit_size.x + label_padding,
+                          top_right.y + exit_size.y + label_padding);
+    draw_list->AddRectFilled(exit_min, exit_max, IM_COL32(0, 0, 0, 170), 6.0f);
+    draw_list->AddText(top_right, IM_COL32(235, 235, 235, 255), exit_text);
+  }
+
+  std::string PanelHint() const {
+    return std::string("F6 Align: ") + (align_vertical_ ? "on" : "off") +
+           "   F7 Near: " + (near_mode_ ? "on" : "off");
+  }
+
   void OpenFullscreenVideo(const std::string& stream_key) {
+    focus_signal_check_ = true;
     EnsureWindowFullscreen(true);
     fullscreen_video_stream_key_ = stream_key;
     focus_fullscreen_video_ = true;
   }
 
   void CloseFullscreenVideo() {
+    stereo_check_ = {};
     fullscreen_video_stream_key_.clear();
     focus_fullscreen_video_ = false;
     EnsureWindowFullscreen(false);
@@ -2735,6 +2965,13 @@ class RtcConsoleApp {
   rtc_console::FisheyeRectification calibration_;
   bool rectify_ = true;
   double fullscreen_aspect_ = 0;
+  rtc_console::AppConfig panel_config_;
+  bool panel_active_ = false;
+  bool align_vertical_ = true;
+  bool near_mode_ = false;
+  bool focus_signal_check_ = true;
+  int signal_width_ = 0, signal_height_ = 0;
+  std::string signal_size_;
   rtc_console::RectifiedView fullscreen_view_;
   std::mutex vision_detection_mutex_;
   std::map<std::string, VisionDetectionOverlayView> vision_detections_by_source_;
@@ -2749,6 +2986,7 @@ class RtcConsoleApp {
   float video_panel_top_ = control_panel_top_ + control_panel_height_ + kPanelGap;
   float video_panel_height_ = 595.0f;
   std::string fullscreen_video_stream_key_;
+  StereoCheck stereo_check_;
   bool focus_fullscreen_video_ = false;
   bool fullscreen_video_window_forced_ = false;
   bool fullscreen_video_window_was_fullscreen_ = false;

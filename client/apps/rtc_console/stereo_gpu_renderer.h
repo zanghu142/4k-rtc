@@ -14,6 +14,8 @@ enum class StereoTestPattern {
   kLeftWhite = 1,
   kRightWhite = 2,
   kGrid = 3,
+  kBothLeft = 4,
+  kBothRight = 5,
 };
 
 class StereoGpuRenderer {

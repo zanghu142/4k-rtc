@@ -25,12 +25,18 @@ void CheckView(const rtc_console::FisheyeRectification& calibration,
       for (int x = 0; x <= 240; ++x) {
         const rtc_console::ImagePoint p{view.left + x * view.width / 240,
                                         view.top + y * view.height / 120};
-        const auto source = eye.ToSource(p);
+        const auto sample = view.SampleRay(p, i);
+        const auto source = eye.ToSource(sample);
         Check(source.x > 0 && source.x < 1 && source.y > 0 && source.y < 1,
               "out of bounds");
         const auto back = eye.ToRectified(source);
-        Check(std::abs(back.x - p.x) < 1e-8 && std::abs(back.y - p.y) < 1e-8,
+        Check(std::abs(back.x - sample.x) < 1e-8 &&
+                  std::abs(back.y - sample.y) < 1e-8,
               "round trip");
+        const auto displayed = view.DisplayRay(sample, i);
+        Check(std::abs(displayed.x - p.x) < 1e-12 &&
+                  std::abs(displayed.y - p.y) < 1e-12,
+              "alignment round trip");
       }
     }
   }
@@ -56,6 +62,17 @@ int main() {
         std::abs(full.average_loss() - 27.09) < 0.01, "source area");
   Check(std::abs(view.width - 2.873166) < 1e-5 &&
         std::abs(view.height - 1.277611) < 1e-5, "common field of view");
+  const double panel_aspect = 2236.0 / 1204.0;
+  const auto panel = calibration.Fill(panel_aspect);
+  const auto alignment = rtc_console::StereoAlignment::FromPixels(
+      panel, 0.56, 4.26, 80);
+  const auto aligned = calibration.Fill(panel_aspect, alignment);
+  Check(aligned.alignment.disparity > 0 && aligned.width < panel.width &&
+            aligned.height < panel.height,
+        "reserve room for panel alignment");
+  Check(std::abs(alignment.disparity - 80.0 * panel.width / 2236.0) < 1e-12,
+        "convert horizontal disparity to rectified units");
+  CheckView(calibration, aligned);
   // 使用 OpenCV 按标定外参投影四个不同深度的空间点。
   const double pairs[][4] = {
       {925.27912683, 700.97051281, 1195.24913526, 708.15581075},

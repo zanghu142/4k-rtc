@@ -173,15 +173,75 @@ bool FisheyeRectification::Load(const std::string& path, std::string* error) {
   }
 }
 
-RectifiedView FisheyeRectification::Fill(double aspect) const {
+StereoAlignment StereoAlignment::FromPixels(const RectifiedView& view,
+                                            double center_px, double rise_px,
+                                            double disparity_px) {
+  constexpr double kPanelWidth = 2236.0;
+  constexpr double kPanelHeight = 1204.0;
+  const double y_unit = view.height / kPanelHeight;
+  // rise_px 表示屏幕左右边缘之间的垂直像素差。
+  const double slope = rise_px * y_unit / view.width;
+  return {center_px * y_unit - slope * (view.left + view.width * 0.5),
+          slope, disparity_px * view.width / kPanelWidth};
+}
+
+ImagePoint RectifiedView::SampleRay(ImagePoint ray, int eye) const {
+  const double sign = eye == 0 ? 0.5 : -0.5;
+  ray.x += sign * alignment.disparity;
+  ray.y += sign * (alignment.center + alignment.rise * ray.x);
+  return ray;
+}
+
+ImagePoint RectifiedView::DisplayRay(ImagePoint ray, int eye) const {
+  const double sign = eye == 0 ? 0.5 : -0.5;
+  ray.y -= sign * (alignment.center + alignment.rise * ray.x);
+  ray.x -= sign * alignment.disparity;
+  return ray;
+}
+
+RectifiedView FisheyeRectification::Fill(double aspect,
+                                        StereoAlignment alignment) const {
   if (!valid() || !(aspect > 0) || !std::isfinite(aspect)) {
     return view_;
   }
+  // 在两个眼位的反投影都落在公共视场内的前提下，二分求最大等比矩形。
+  const double available_width = view_.width - std::abs(alignment.disparity);
+  if (!(available_width > 0)) return Fill(aspect);
+  const double center_x = view_.left + view_.width * 0.5;
+  const double center_y = view_.top + view_.height * 0.5;
+  const double available_half_height = std::min(
+      center_y - view_.top, view_.top + view_.height - center_y);
+  double low = 0;
+  double high = std::min(view_.height, available_width / aspect);
+  for (int i = 0; i < 64; ++i) {
+    const double candidate_height = (low + high) * 0.5;
+    const double candidate_width = candidate_height * aspect;
+    const double left = center_x - candidate_width * 0.5;
+    const double right = center_x + candidate_width * 0.5;
+    double max_vertical_shift = 0;
+    for (int eye = 0; eye < 2; ++eye) {
+      for (double x : {left, right}) {
+        const double sample_x = x + (eye == 0 ? 0.5 : -0.5) *
+                                      alignment.disparity;
+        max_vertical_shift = std::max(
+            max_vertical_shift,
+            std::abs(alignment.center + alignment.rise * sample_x));
+      }
+    }
+    if (candidate_height * 0.5 + max_vertical_shift <=
+        available_half_height) {
+      low = candidate_height;
+    } else {
+      high = candidate_height;
+    }
+  }
+  if (!(low > 0)) return Fill(aspect);
   RectifiedView result = view_;
-  result.width = std::min(view_.width, view_.height * aspect);
-  result.height = std::min(view_.height, view_.width / aspect);
-  result.left += (view_.width - result.width) * 0.5;
-  result.top += (view_.height - result.height) * 0.5;
+  result.alignment = alignment;
+  result.height = low;
+  result.width = low * aspect;
+  result.left = center_x - result.width * 0.5;
+  result.top = center_y - result.height * 0.5;
   Measure(&result);
   return result;
 }
@@ -195,14 +255,14 @@ void FisheyeRectification::Measure(RectifiedView* view) const {
       {x, y}, {x + w, y}, {x + w, y + h}, {x, y + h}, {x, y}};
   for (int i = 0; i < 2; ++i) {
     double twice_area = 0;
-    auto prev = eyes_[i].ToSource(corners[0]);
+    auto prev = eyes_[i].ToSource(view->SampleRay(corners[0], i));
     for (int edge = 0; edge < 4; ++edge) {
       const auto& a = corners[edge];
       const auto& b = corners[edge + 1];
       for (int j = 1; j <= steps; ++j) {
         const double t = static_cast<double>(j) / steps;
-        const auto p = eyes_[i].ToSource(
-            {a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t});
+        const auto p = eyes_[i].ToSource(view->SampleRay(
+            {a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t}, i));
         Require(p.x >= 0 && p.x <= 1 && p.y >= 0 && p.y <= 1,
                 "rectification outside image");
         twice_area += prev.x * p.y - prev.y * p.x;

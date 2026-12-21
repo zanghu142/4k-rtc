@@ -1,5 +1,6 @@
 #include "rtc_console_options.h"
 
+#include <cmath>
 #include <fstream>
 #include <iostream>
 #include <stdexcept>
@@ -76,6 +77,25 @@ AppConfig LoadConfig(const std::string& config_path) {
           "config field must be a boolean: console.auto_open_room");
     }
     config.auto_open_room = auto_open_room.get<bool>();
+  }
+  if (console.contains("stereo_2236x1204")) {
+    const auto& panel = console.at("stereo_2236x1204");
+    if (!panel.is_object()) {
+      throw std::runtime_error("expected object: console.stereo_2236x1204");
+    }
+    const auto pixels = [&panel](const char* key, double limit) {
+      if (!panel.contains(key)) return 0.0;
+      const auto& value = panel.at(key);
+      if (value.is_number()) {
+        const double v = value.get<double>();
+        if (std::isfinite(v) && std::abs(v) <= limit) return v;
+      }
+      throw std::runtime_error(std::string("invalid console.stereo_2236x1204.") + key);
+    };
+    config.stereo_panel = true;
+    config.vertical_center_px = pixels("vertical_center_px", 16);
+    config.vertical_rise_px = pixels("vertical_rise_px", 32);
+    config.near_disparity_px = pixels("near_disparity_px", 200);
   }
   return config;
 }

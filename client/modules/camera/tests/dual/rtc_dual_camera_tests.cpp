@@ -108,14 +108,14 @@ void TestDualCudaConversionPipeline() {
   const std::vector<uint8_t> second_left = MakeUyvyFrame(41, 50, 60);
   const std::vector<uint8_t> second_right = MakeUyvyFrame(61, 70, 80);
   const std::vector<uint8_t> expected_first = {
-      1, 3, 21, 23,
-      5, 7, 25, 27,
+      2, 4, 22, 24,
+      6, 8, 26, 28,
       13, 33,
       23, 43,
   };
   const std::vector<uint8_t> expected_second = {
-      41, 43, 61, 63,
-      45, 47, 65, 67,
+      42, 44, 62, 64,
+      46, 48, 66, 68,
       53, 73,
       63, 83,
   };
@@ -169,8 +169,8 @@ void TestMixedNv12AndUyvyConversion() {
   const std::vector<uint8_t> left_nv12 = {1, 2, 3, 4, 5, 6};
   const std::vector<uint8_t> right_uyvy = MakeUyvyFrame(21, 30, 40);
   const std::vector<uint8_t> expected_i420 = {
-      1, 2, 21, 23,
-      3, 4, 25, 27,
+      1, 2, 22, 24,
+      3, 4, 26, 28,
       5, 33,
       6, 43,
   };

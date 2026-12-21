@@ -326,10 +326,18 @@ void V4l2CameraDevice::ConfigureFormat(const CameraCaptureOptions& options) {
   };
 
   bool format_set = false;
+  const v4l2_format requested = desired;
   for (uint32_t fmt : kPreferredFormats) {
+    // 驱动会改写请求，尝试下一种格式前恢复原始采集尺寸。
+    desired = requested;
     desired.fmt.pix.pixelformat = fmt;
     if (Xioctl(fd_, VIDIOC_S_FMT, &desired) == 0 &&
         desired.fmt.pix.pixelformat == fmt) {
+      if (options.require_exact_size &&
+          ((options.width > 0 && desired.fmt.pix.width != requested.fmt.pix.width) ||
+           (options.height > 0 && desired.fmt.pix.height != requested.fmt.pix.height))) {
+        continue;
+      }
       format_ = desired;
       format_set = true;
       rtc_logging::LogInfo(std::string("camera ") + options.device + " set to " +
@@ -353,7 +361,8 @@ void V4l2CameraDevice::ConfigureFormat(const CameraCaptureOptions& options) {
 
   if (!format_set) {
     throw std::runtime_error(
-        "unable to apply the requested pixel format on " + options.device +
+        "unable to apply capture format " + std::to_string(options.width) +
+        "x" + std::to_string(options.height) + " on " + options.device +
         " (tried UYVY, YUYV, NV12)");
   }
 }

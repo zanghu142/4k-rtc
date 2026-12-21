@@ -114,6 +114,7 @@ uniform int u_framebuffer_height;
 uniform int u_pattern;
 uniform int u_interleave;
 uniform vec4 u_view;
+uniform vec4 u_alignment;
 uniform vec4 u_camera[10];
 
 vec2 sourceUV(vec2 p, bool left_eye) {
@@ -122,6 +123,9 @@ vec2 sourceUV(vec2 p, bool left_eye) {
   vec4 k = u_camera[base];
   vec4 d = u_camera[base + 1];
   vec3 ray = vec3(u_view.xy + p * u_view.zw, 1.0);
+  float direction = left_eye ? 0.5 : -0.5;
+  ray.x += direction * u_alignment.z;
+  ray.y += direction * (u_alignment.x + u_alignment.y * ray.x);
   mat3 inverse_rotation = mat3(u_camera[base + 2].xyz,
                                u_camera[base + 3].xyz,
                                u_camera[base + 4].xyz);
@@ -164,6 +168,8 @@ void main() {
   } else {
     columns = floor((size.x + 1.0 - mod(x - u_bounds.x, 2.0)) * 0.5);
   }
+  if (u_pattern == 4) left_eye = true;
+  if (u_pattern == 5) left_eye = false;
   vec2 count = vec2(max(columns, 1.0), size.y);
   vec2 center = vec2((column + 0.5) / count.x, local.y);
   vec2 footprint = step(eye_size, count);
@@ -233,6 +239,7 @@ struct StereoGpuRenderer::Impl {
   GLint framebuffer_height_uniform = -1;
   GLint interleave_uniform = -1;
   GLint view_uniform = -1;
+  GLint alignment_uniform = -1;
   GLint camera_uniform = -1;
   GLint pattern_uniform = -1;
   bool ready = false;
@@ -289,6 +296,10 @@ struct StereoGpuRenderer::Impl {
                             static_cast<int>(data->pattern));
     renderer->gl.uniform_1i(renderer->interleave_uniform, data->interleave);
     const auto& view = data->view;
+    renderer->gl.uniform_4f(renderer->alignment_uniform,
+                            static_cast<float>(view.alignment.center),
+                            static_cast<float>(view.alignment.rise),
+                            static_cast<float>(view.alignment.disparity), 0);
     renderer->gl.uniform_4f(renderer->view_uniform, static_cast<float>(view.left),
                             static_cast<float>(view.top), static_cast<float>(view.width),
                             static_cast<float>(view.height));
@@ -391,6 +402,8 @@ bool StereoGpuRenderer::Initialize() {
   impl_->interleave_uniform =
       impl_->gl.get_uniform_location(impl_->program, "u_interleave");
   impl_->view_uniform = impl_->gl.get_uniform_location(impl_->program, "u_view");
+  impl_->alignment_uniform =
+      impl_->gl.get_uniform_location(impl_->program, "u_alignment");
   impl_->camera_uniform =
       impl_->gl.get_uniform_location(impl_->program, "u_camera[0]");
   impl_->pattern_uniform =
@@ -401,7 +414,8 @@ bool StereoGpuRenderer::Initialize() {
                  impl_->source_size_uniform >= 0 &&
                  impl_->framebuffer_height_uniform >= 0 &&
                  impl_->interleave_uniform >= 0 && impl_->view_uniform >= 0 &&
-                 impl_->camera_uniform >= 0 && impl_->pattern_uniform >= 0;
+                 impl_->alignment_uniform >= 0 && impl_->camera_uniform >= 0 &&
+                 impl_->pattern_uniform >= 0;
   if (!impl_->ready) {
     impl_->diagnostic = "failed to initialize stereo shader uniforms or VAO";
   } else {

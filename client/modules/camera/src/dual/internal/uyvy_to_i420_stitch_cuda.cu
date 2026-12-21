@@ -12,6 +12,12 @@ constexpr int kUyvyFormat = 0;
 constexpr int kYuyvFormat = 1;
 constexpr int kNv12Format = 2;
 
+// 横向缩小一半时取相邻亮度均值，采样中心落在两个原始像素之间。
+__device__ inline uint8_t PairLuma(const uint8_t* pair, bool yuyv) {
+  const int y = yuyv ? 0 : 1;
+  return static_cast<uint8_t>((pair[y] + pair[y + 2] + 1) / 2);
+}
+
 std::string MakeCudaError(const char* action, cudaError_t code) {
   std::ostringstream oss;
   oss << action << " failed: " << cudaGetErrorString(code) << " ("
@@ -80,10 +86,10 @@ __global__ void DualCameraToI420SideBySideKernel(
   const uint8_t* pair00 = row0 + src_x * 2;
   const uint8_t* pair01 = row0 + (src_x + 2) * 2;
   const bool is_yuyv = source_format == kYuyvFormat;
-  const uint8_t y00 = is_yuyv ? pair00[0] : pair00[1];
+  const uint8_t y00 = PairLuma(pair00, is_yuyv);
   const uint8_t u00 = is_yuyv ? pair00[1] : pair00[0];
   const uint8_t v00 = is_yuyv ? pair00[3] : pair00[2];
-  const uint8_t y01 = is_yuyv ? pair01[0] : pair01[1];
+  const uint8_t y01 = PairLuma(pair01, is_yuyv);
   const uint8_t u01 = is_yuyv ? pair01[1] : pair01[0];
   const uint8_t v01 = is_yuyv ? pair01[3] : pair01[2];
   dst_y[src_y0 * dst_stride_y + dst_x] = y00;
@@ -96,10 +102,10 @@ __global__ void DualCameraToI420SideBySideKernel(
     const uint8_t* row1 = src + src_y1 * src_stride;
     const uint8_t* pair10 = row1 + src_x * 2;
     const uint8_t* pair11 = row1 + (src_x + 2) * 2;
-    const uint8_t y10 = is_yuyv ? pair10[0] : pair10[1];
+    const uint8_t y10 = PairLuma(pair10, is_yuyv);
     const uint8_t u10 = is_yuyv ? pair10[1] : pair10[0];
     const uint8_t v10 = is_yuyv ? pair10[3] : pair10[2];
-    const uint8_t y11 = is_yuyv ? pair11[0] : pair11[1];
+    const uint8_t y11 = PairLuma(pair11, is_yuyv);
     const uint8_t u11 = is_yuyv ? pair11[1] : pair11[0];
     const uint8_t v11 = is_yuyv ? pair11[3] : pair11[2];
     dst_y[src_y1 * dst_stride_y + dst_x] = y10;

@@ -8,6 +8,7 @@ target("rtc_console")
 
     add_files(
         vtsrtc_path("client", "apps", "rtc_console", "main.cpp"),
+        vtsrtc_path("client", "apps", "rtc_console", "stereo_diagnostics.cpp"),
         vtsrtc_path("client", "apps", "rtc_console", "fisheye_rectification.cpp"),
         vtsrtc_path("client", "apps", "rtc_console", "stereo_gpu_renderer.cpp"),
         vtsrtc_path("client", "apps", "rtc_console", "rtc_console_options.cpp")
@@ -63,6 +64,17 @@ target("rtc_console_options_tests")
     )
     add_includedirs(vtsrtc_path("client", "apps", "rtc_console"))
     vtsrtc_add_json_config()
+    if vtsrtc_on_windows() then
+        add_cxflags("/utf-8", {force = true})
+    end
+
+target("rtc_console_stereo_diagnostics_tests")
+    set_kind("binary")
+    set_default(false)
+    add_files(
+        vtsrtc_path("client", "apps", "rtc_console", "stereo_diagnostics.cpp"),
+        vtsrtc_path("client", "apps", "rtc_console", "stereo_diagnostics_tests.cpp")
+    )
     if vtsrtc_on_windows() then
         add_cxflags("/utf-8", {force = true})
     end

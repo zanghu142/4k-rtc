@@ -9,9 +9,21 @@ struct ImagePoint {
   double x, y;
 };
 
+struct StereoAlignment {
+  double center = 0;
+  double rise = 0;
+  double disparity = 0;
+  static StereoAlignment FromPixels(const struct RectifiedView& view,
+                                    double center_px, double rise_px,
+                                    double disparity_px);
+};
+
 struct RectifiedView {
   double left = 0, top = 0, width = 0, height = 0;
   double loss[2] = {};
+  StereoAlignment alignment;
+  ImagePoint SampleRay(ImagePoint ray, int eye) const;
+  ImagePoint DisplayRay(ImagePoint ray, int eye) const;
   double average_loss() const { return (loss[0] + loss[1]) * 0.5; }
 };
 
@@ -31,7 +43,7 @@ class FisheyeRectification {
   bool valid() const { return view_.width > 0; }
   const FisheyeEye& eye(int index) const { return eyes_[index]; }
   const RectifiedView& view() const { return view_; }
-  RectifiedView Fill(double aspect) const;
+  RectifiedView Fill(double aspect, StereoAlignment alignment = {}) const;
 
  private:
   void Measure(RectifiedView* view) const;

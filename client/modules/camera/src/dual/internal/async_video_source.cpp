@@ -301,6 +301,7 @@ uint64_t AsyncDualCameraVideoSource::captured_frames() const {
 void AsyncDualCameraVideoSource::CaptureLoop() {
   try {
     rtc_camera::CameraCaptureOptions left_camera_options = config_.options;
+    left_camera_options.require_exact_size = true;
     left_camera_options.device = config_.left_device;
 
     std::shared_ptr<rtc_camera::V4l2CameraDevice> left_device(
@@ -309,6 +310,7 @@ void AsyncDualCameraVideoSource::CaptureLoop() {
     LogCameraInfo("left camera", *left_device);
 
     rtc_camera::CameraCaptureOptions right_camera_options = config_.options;
+    right_camera_options.require_exact_size = true;
     right_camera_options.device = config_.right_device;
     if (right_camera_options.width == 0) {
       right_camera_options.width = static_cast<int>(left_device->width());
@@ -325,6 +327,10 @@ void AsyncDualCameraVideoSource::CaptureLoop() {
     if (left_device->height() != right_device->height()) {
       throw std::runtime_error(
           "camera heights do not match, unable to stitch side-by-side");
+    }
+    if (ConvertedOutputWidth(*left_device) != ConvertedOutputWidth(*right_device)) {
+      throw std::runtime_error(
+          "stereo eye widths differ after conversion; check camera pixel formats");
     }
 
     rtc_logging::LogInfo(std::string("sampled left output: ") +

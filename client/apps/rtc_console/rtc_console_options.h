@@ -12,6 +12,10 @@ struct AppOptions {
 };
 
 struct AppConfig {
+  bool stereo_panel = false;
+  double vertical_center_px = 0;
+  double vertical_rise_px = 0;
+  double near_disparity_px = 0;
   std::string room_id = "zhejianglab";
   bool auto_open_room = false;
 };

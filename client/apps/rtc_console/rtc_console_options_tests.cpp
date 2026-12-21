@@ -72,6 +72,18 @@ void TestConfig() {
   Check(!disabled_config.auto_open_room,
         "load disabled room auto-open");
 
+  WriteConfig(path,
+              "{\"console\":{\"stereo_2236x1204\":{"
+              "\"vertical_center_px\":0.56,"
+              "\"vertical_rise_px\":4.26,"
+              "\"near_disparity_px\":80}}}");
+  const rtc_console::AppConfig panel_config = rtc_console::LoadConfig(path);
+  Check(panel_config.stereo_panel, "enable stereo panel configuration");
+  Check(panel_config.vertical_center_px == 0.56 &&
+            panel_config.vertical_rise_px == 4.26 &&
+            panel_config.near_disparity_px == 80,
+        "load stereo panel alignment values");
+
   WriteConfig(path, "{}");
   const rtc_console::AppConfig default_config = rtc_console::LoadConfig(path);
   Check(default_config.room_id == "zhejianglab", "default configured room");
@@ -98,6 +110,19 @@ void TestConfig() {
         std::string::npos;
   }
   Check(invalid_type_rejected, "reject non-boolean room auto-open");
+
+  WriteConfig(path,
+              "{\"console\":{\"stereo_2236x1204\":{"
+              "\"near_disparity_px\":201}}}");
+  bool invalid_panel_rejected = false;
+  try {
+    rtc_console::LoadConfig(path);
+  } catch (const std::runtime_error& ex) {
+    invalid_panel_rejected =
+        std::string(ex.what()).find("stereo_2236x1204.near_disparity_px") !=
+        std::string::npos;
+  }
+  Check(invalid_panel_rejected, "reject excessive panel alignment");
   std::remove(path.c_str());
 }
 

@@ -12,6 +12,7 @@ struct CameraCaptureOptions {
   int timeout_ms = 2000;
   int warmup_frames = 0;
   int warmup_delay_ms = 0;
+  bool require_exact_size = false;
 };
 
 }  // 命名空间 rtc_camera
